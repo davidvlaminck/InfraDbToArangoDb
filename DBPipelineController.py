@@ -88,8 +88,11 @@ class DBPipelineController:
                 elif current_step == DBStep.SYNC:
                     logging.info("[5] Creating root installation assets (Instal)...")
                     self._run_syncing()
+                elif current_step == DBStep.CREATE_BACKUP:
+                    logging.info("[6] Creating backup...")
+                    self._run_backup()
                 elif current_step == DBStep.STOP:
-                    logging.info("[6] Stopping...")
+                    logging.info("[7] Stopping...")
                     # Add finished_at document to params collection
                     try:
                         params_col = db.collection('params')
@@ -158,6 +161,12 @@ class DBPipelineController:
         logging.info("[5] Adding additional assets/attributes, for example root elements")
         db = self.factory.create_connection()
         self._add_additional_content(db)
+        set_db_step(self.pipeline_connection, step=DBStep.CREATE_BACKUP)
+
+    def _run_backup(self):
+        import subprocess, sys
+        script = Path(__file__).parent / "scripts" / "backup_arangodb.py"
+        subprocess.run([sys.executable, str(script)], check=True)
         set_db_step(self.pipeline_connection, step=DBStep.STOP)
 
     def _add_additional_content(self, db):

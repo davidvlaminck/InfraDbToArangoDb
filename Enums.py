@@ -11,7 +11,8 @@ class DBStep(Enum):
     CREATE_INDEXES     = "3_create_indexes"      # Build indexes for performance
     APPLY_CONSTRAINTS  = "4_apply_constraints"   # Enforce schema/data rules
     SYNC               = "5_sync"                # Keep the database in sync
-    STOP               = "6_stop"                # Stopping
+    CREATE_BACKUP      = "6_create_backup"      # Create ArangoDB backup
+    STOP               = "7_stop"                # Stopping
 
 
 @unique
