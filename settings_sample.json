@@ -39,17 +39,24 @@
     },
     "databases" : {
          "prd" : {
-             "database" : "",
-             "user": "",
-             "password": "",
-             "hosts": ["http://127.0.0.1:8529", "http://127.0.0.1:8530"]
-         },
+              "database" : "",
+              "user": "",
+              "password": "",
+              "hosts": ["http://127.0.0.1:8529", "http://127.0.0.1:8530"]
+          },
         "unittest" : {
-             "database" : "unittest",
-             "user": "unittest",
-             "password": "unittest",
-             "hosts": ["unittest", "unittest"]
-         }
+              "database" : "unittest",
+              "user": "unittest",
+              "password": "unittest",
+              "hosts": ["unittest", "unittest"]
+          }
+    },
+    "sync": {
+        "enabled": true,
+        "interval_hours": 24,
+        "batch_size": 1000,
+        "max_retries": 10,
+        "retry_base_delay_seconds": 30
     },
      "health_db" : {
          "path" : "/opt/data-platform/RSA_Health/health.db"

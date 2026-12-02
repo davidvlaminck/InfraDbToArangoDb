@@ -64,6 +64,19 @@ class DBPipelineController:
         with open(settings_path, 'r') as file:
             return json.load(file)
 
+    def get_sync_settings(self) -> dict:
+        """Get sync configuration with defaults."""
+        defaults = {
+            "enabled": True,
+            "interval_hours": 24,
+            "batch_size": 1000,
+            "max_retries": 10,
+            "retry_base_delay_seconds": 30
+        }
+        sync_config = self.settings.get("sync", {})
+        # Merge with defaults
+        return {**defaults, **sync_config}
+
     def run(self):
         db = self.factory.create_connection()
         while True:
