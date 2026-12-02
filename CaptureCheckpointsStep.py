@@ -3,6 +3,7 @@ import time
 from typing import Dict, Any
 from Enums import ResourceEnum, DBStep
 from GenericDbFunctions import set_db_step
+from FeedproxyPagination import FeedproxyPagination
 
 
 class CaptureCheckpointsStep:
@@ -20,6 +21,7 @@ class CaptureCheckpointsStep:
         self.eminfra_client = eminfra_client
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
+        self.pagination = FeedproxyPagination(eminfra_client, max_retries, retry_base_delay)
 
     def execute(self):
         db = self.factory.create_connection()
@@ -35,52 +37,57 @@ class CaptureCheckpointsStep:
         feed_name = resource.value
         logging.info(f"  Capturing checkpoint for {feed_name}...")
 
-        feed_page = self._get_latest_feed_page(feed_name)
+        # Get the page range from beginning to latest
+        page_range = self.pagination.get_page_range(feed_name, checkpoint_event_uuid=None, checkpoint_page=0)
 
-        if not feed_page.entries:
-            logging.warning(f"  No entries found in latest feed page for {feed_name}")
+        if page_range.end_page < 1:
+            logging.warning(f"  No pages found for {feed_name}")
             event_uuid = None
             page_number = 0
         else:
-            latest_entry = feed_page.entries[0]
-            event_uuid = latest_entry.id
-            page_number = self._extract_page_number(feed_page.id)
-            logging.info(f"  Latest event for {feed_name}: {event_uuid} (page {page_number})")
+            # Get the first entry on the LAST page (newest overall)
+            feed_page = self._get_feed_page(feed_name, page_range.end_page)
+            if not feed_page.entries:
+                logging.warning(f"  No entries found on last page ({page_range.end_page}) for {feed_name}")
+                event_uuid = None
+                page_number = page_range.end_page
+            else:
+                latest_entry = feed_page.entries[0]  # First entry on last page = newest overall
+                event_uuid = latest_entry.id
+                event_updated = latest_entry.updated
+                event_type = latest_entry._type
+                page_number = page_range.end_page
+                logging.info(f"  Latest event for {feed_name}:")
+                logging.info(f"    UUID: {event_uuid}")
+                logging.info(f"    Updated: {event_updated}")
+                logging.info(f"    Type: {event_type}")
+                logging.info(f"    Page: {page_number}")
 
         self._save_checkpoint(db, feed_name, page_number, event_uuid)
 
-    def _get_latest_feed_page(self, feed_name: str):
-        """Get the latest feedproxy page with retry logic."""
+    def _get_feed_page(self, feed_name: str, page_num: int):
+        """Get a specific feed page with retry logic."""
         last_exception = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 return self.eminfra_client.feed_service.get_feedproxy_page(
                     feed_name=feed_name,
-                    page_num=-1,
-                    page_size=1
+                    page_num=page_num,
+                    page_size=100
                 )
             except Exception as e:
                 last_exception = e
                 delay = self.retry_base_delay * (2 ** (attempt - 1))
                 logging.warning(
-                    f"  Attempt {attempt}/{self.max_retries} failed for {feed_name}: {e}. "
+                    f"  Attempt {attempt}/{self.max_retries} failed for {feed_name} page {page_num}: {e}. "
                     f"Retrying in {delay:.0f}s..."
                 )
                 if attempt < self.max_retries:
                     time.sleep(delay)
 
         raise RuntimeError(
-            f"Failed to get latest feed page for {feed_name} after {self.max_retries} attempts"
+            f"Failed to get feed page {page_num} for {feed_name} after {self.max_retries} attempts"
         ) from last_exception
-
-    def _extract_page_number(self, feed_page_id: str) -> int:
-        """Extract page number from feed page ID (URL)."""
-        try:
-            parts = feed_page_id.rstrip('/').split('/')
-            return int(parts[-1])
-        except (ValueError, IndexError):
-            logging.warning(f"  Could not extract page number from feed page ID: {feed_page_id}")
-            return 0
 
     def _save_checkpoint(self, db, feed_name: str, page_number: int, event_uuid: str | None):
         """Save checkpoint to params collection."""
