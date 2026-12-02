@@ -120,7 +120,7 @@ class FeedproxyPagination:
                 feed_page = self.eminfra_client.feed_service.get_feedproxy_page(
                     feed_name=feed_name,
                     page_num=mid,
-                    page_size=1
+                    page_size=100
                 )
 
                 if not feed_page.entries:
