@@ -73,26 +73,32 @@ class DBPipelineController:
                 if current_step is None or current_step == DBStep.CREATE_DB:
                     logging.info("[0] Creating the database...")
                     self._create_db()
+                elif current_step == DBStep.CAPTURE_CHECKPOINTS:
+                    logging.info("[1] Capturing feedproxy checkpoints...")
+                    self._run_capture_checkpoints()
                 elif current_step == DBStep.INITIAL_FILL:
-                    logging.info("[1] Filling the database...")
+                    logging.info("[2] Filling the database...")
                     self._run_fill()
                 elif current_step == DBStep.EXTRA_DATA_FILL:
-                    logging.info("[2] Do some additional filling...")
+                    logging.info("[3] Do some additional filling...")
                     self._run_extra_fill()
                 elif current_step == DBStep.CREATE_INDEXES:
-                    logging.info("[3] Adding indices and graphs...")
+                    logging.info("[4] Adding indices and graphs...")
                     self._run_indices()
                 elif current_step == DBStep.APPLY_CONSTRAINTS:
-                    logging.info("[4] Applying constraints...")
+                    logging.info("[5] Applying constraints...")
                     self._run_constraints()
-                elif current_step == DBStep.SYNC:
-                    logging.info("[5] Creating root installation assets (Instal)...")
-                    self._run_syncing()
+                elif current_step == DBStep.DAILY_SYNC:
+                    logging.info("[6] Running daily sync...")
+                    self._run_daily_sync()
+                elif current_step == DBStep.CREATE_DERIVED_DATA:
+                    logging.info("[7] Creating derived data (instal roots, technieken)...")
+                    self._run_create_derived_data()
                 elif current_step == DBStep.CREATE_BACKUP:
-                    logging.info("[6] Creating backup...")
+                    logging.info("[8] Creating backup...")
                     self._run_backup()
                 elif current_step == DBStep.STOP:
-                    logging.info("[7] Stopping...")
+                    logging.info("[9] Stopping...")
                     # Add finished_at document to params collection
                     try:
                         params_col = db.collection('params')
@@ -124,7 +130,7 @@ class DBPipelineController:
     def _create_db(self):
         step_runner = CreateDBStep(self.factory)
         step_runner.execute()
-        set_db_step(self.pipeline_connection, step=DBStep.INITIAL_FILL)
+        set_db_step(self.pipeline_connection, step=DBStep.CAPTURE_CHECKPOINTS)
 
     def _run_fill(self):
         # determine max attempts (default 10)
@@ -155,12 +161,24 @@ class DBPipelineController:
 
     def _run_constraints(self):
         logging.debug("Constraints are currently handled in the CreateIndicesStep.")
-        set_db_step(self.pipeline_connection, step=DBStep.SYNC)
+        set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
 
-    def _run_syncing(self):
+    def _run_create_derived_data(self):
         logging.info("[5] Adding additional assets/attributes, for example root elements")
         db = self.factory.create_connection()
         self._add_additional_content(db)
+        set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
+
+    def _run_capture_checkpoints(self):
+        """Capture feedproxy checkpoints before initial fill."""
+        # TODO: Implement in ticket 03
+        # For now, just transition to INITIAL_FILL
+        set_db_step(self.pipeline_connection, step=DBStep.INITIAL_FILL)
+
+    def _run_daily_sync(self):
+        """Run daily feedproxy sync loop."""
+        # TODO: Implement in tickets 07-09
+        # For now, just transition to CREATE_BACKUP
         set_db_step(self.pipeline_connection, step=DBStep.CREATE_BACKUP)
 
     def _run_backup(self):

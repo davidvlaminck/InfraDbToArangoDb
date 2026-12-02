@@ -5,14 +5,16 @@ import colorama
 
 
 class DBStep(Enum):
-    CREATE_DB          = "0_create_db"           # Set up the initial database
-    INITIAL_FILL       = "1_initial_fill"        # Populate the DB with base data
-    EXTRA_DATA_FILL    = "2_extra_data_fill"     # Add supplementary/derived data
-    CREATE_INDEXES     = "3_create_indexes"      # Build indexes for performance
-    APPLY_CONSTRAINTS  = "4_apply_constraints"   # Enforce schema/data rules
-    SYNC               = "5_sync"                # Keep the database in sync
-    CREATE_BACKUP      = "6_create_backup"      # Create ArangoDB backup
-    STOP               = "7_stop"                # Stopping
+    CREATE_DB              = "0_create_db"                  # Set up the initial database
+    CAPTURE_CHECKPOINTS    = "1_capture_checkpoints"        # Capture feedproxy checkpoints before initial fill
+    INITIAL_FILL           = "2_initial_fill"               # Populate the DB with base data
+    EXTRA_DATA_FILL        = "3_extra_data_fill"            # Add supplementary/derived data
+    CREATE_INDEXES         = "4_create_indexes"             # Build indexes for performance
+    APPLY_CONSTRAINTS      = "5_apply_constraints"          # Enforce schema/data rules
+    DAILY_SYNC             = "6_daily_sync"                 # Daily feedproxy sync loop
+    CREATE_DERIVED_DATA    = "7_create_derived_data"        # Create derived data (instal roots, technieken)
+    CREATE_BACKUP          = "8_create_backup"              # Create ArangoDB backup
+    STOP                   = "9_stop"                       # Stopping
 
 
 @unique
