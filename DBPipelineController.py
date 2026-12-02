@@ -10,6 +10,7 @@ from API.auth.enums import AuthType, Environment
 from ArangoDBConnectionFactory import ArangoDBConnectionFactory
 from CreateDBStep import CreateDBStep
 from CreateIndicesStep import CreateIndicesStep
+from CaptureCheckpointsStep import CaptureCheckpointsStep
 from Enums import DBStep, ResourceEnum
 from ExtraFillStep import ExtraFillStep
 from GenericDbFunctions import get_db_step, set_db_step
@@ -184,9 +185,14 @@ class DBPipelineController:
 
     def _run_capture_checkpoints(self):
         """Capture feedproxy checkpoints before initial fill."""
-        # TODO: Implement in ticket 03
-        # For now, just transition to INITIAL_FILL
-        set_db_step(self.pipeline_connection, step=DBStep.INITIAL_FILL)
+        sync_settings = self.get_sync_settings()
+        step_runner = CaptureCheckpointsStep(
+            self.factory,
+            self.eminfra_client,
+            max_retries=sync_settings.get("max_retries", 10),
+            retry_base_delay=sync_settings.get("retry_base_delay_seconds", 30.0),
+        )
+        step_runner.execute()
 
     def _run_daily_sync(self):
         """Run daily feedproxy sync loop."""
