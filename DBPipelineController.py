@@ -202,30 +202,31 @@ class DBPipelineController:
         step_runner.execute()
 
     def _run_daily_sync(self):
-        """Run daily feedproxy sync loop: collect events from checkpoint to latest, fetch objects, upsert into ArangoDB."""
+        """Run daily feedproxy sync loop.
+
+        The feed is processed in batches of ~``batch_pages`` pages. After each
+        batch the events are upserted and the checkpoint is advanced to the
+        entry with the latest ``updated`` timestamp in that batch. This bounds
+        memory usage and means a crash/time-out loses at most one batch of
+        progress.
+        """
         sync_settings = self.get_sync_settings()
-        interval_hours = sync_settings.get("interval_hours", 24)
         batch_size = sync_settings.get("batch_size", 1000)
         max_retries = sync_settings.get("max_retries", 10)
         retry_base_delay = sync_settings.get("retry_base_delay_seconds", 30.0)
+        batch_pages = sync_settings.get("batch_pages", 20)
 
-        resources = ['assets', 'agents', 'assetrelaties', 'betrokkenerelaties']
+        db = self.factory.create_connection()
+
+        # Phase ordering: assets + agents first, then relations.
+        phases = [
+            ['assets', 'agents'],
+            ['assetrelaties', 'betrokkenerelaties'],
+        ]
 
         for attempt in range(1, max_retries + 1):
             try:
                 logging.info(f"Daily sync attempt {attempt}/{max_retries}")
-
-                # Get checkpoints from params collection
-                db = self.factory.create_connection()
-                params = db.collection('params')
-                checkpoints = {}
-                for resource in resources:
-                    doc = params.get(f'sync_{resource}')
-                    if doc:
-                        checkpoints[resource] = {'event_uuid': doc.get('event_uuid'), 'page': doc.get('page')}
-
-                logging.info(f"Starting daily sync for resources: {resources}")
-                logging.info(f"Checkpoints: {checkpoints}")
 
                 pagination = FeedproxyPagination(self.eminfra_client)
                 factory = FeedEventCollectorFactory(self.eminfra_client, pagination)
@@ -237,43 +238,13 @@ class DBPipelineController:
                     max_workers=10,
                 )
 
-                # Phase 1: assets + agents (parallel)
-                phase1_resources = ['assets', 'agents']
-                logging.info("Phase 1: syncing assets + agents")
-                phase1_checkpoints = {r: checkpoints.get(r, {}) for r in phase1_resources}
-                phase1_results = factory.collect_all(phase1_checkpoints, resources=phase1_resources)
-                for resource, result in phase1_results.items():
-                    logging.info(f"  {resource}: {result.summary()}")
-                fetcher.process_events(phase1_results, db)
-
-                # Phase 2: assetrelaties + betrokkenerelaties (parallel, after phase 1)
-                phase2_resources = ['assetrelaties', 'betrokkenerelaties']
-                logging.info("Phase 2: syncing assetrelaties + betrokkenerelaties")
-                phase2_checkpoints = {r: checkpoints.get(r, {}) for r in phase2_resources}
-                phase2_results = factory.collect_all(phase2_checkpoints, resources=phase2_resources)
-                for resource, result in phase2_results.items():
-                    logging.info(f"  {resource}: {result.summary()}")
-                fetcher.process_events(phase2_results, db)
-
-                results = {**phase1_results, **phase2_results}
-
-                # Update checkpoints to latest event UUIDs
-                pagination = FeedproxyPagination(self.eminfra_client)
-                for resource in resources:
-                    latest_page = pagination._get_latest_page(resource)
-                    if latest_page:
-                        feed_page = self.eminfra_client.feed_service.get_feedproxy_page(
-                            feed_name=resource, page_num=latest_page, page_size=100
+                for phase_resources in phases:
+                    logging.info(f"Syncing phase: {phase_resources}")
+                    for resource in phase_resources:
+                        self._sync_resource_in_batches(
+                            resource, factory, fetcher, db,
+                            batch_pages=batch_pages,
                         )
-                        if feed_page.entries:
-                            latest_uuid = feed_page.entries[0].id
-                            params.update({
-                                '_key': f'sync_{resource}',
-                                'event_uuid': latest_uuid,
-                                'page': latest_page,
-                                'last_sync': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                            })
-                            logging.info(f"Updated checkpoint for {resource}: page={latest_page}, uuid={latest_uuid}")
 
                 logging.info("Daily sync complete. Transitioning to CREATE_DERIVED_DATA.")
                 set_db_step(self.pipeline_connection, step=DBStep.CREATE_DERIVED_DATA)
@@ -281,13 +252,70 @@ class DBPipelineController:
 
             except Exception as e:
                 delay = retry_base_delay * (2 ** (attempt - 1))
-                logging.error(f"Daily sync attempt {attempt} failed: {e}")
+                logging.error(f"Daily sync attempt {attempt} failed: {e}", exc_info=True)
                 if attempt < max_retries:
                     logging.info(f"Retrying in {delay:.1f} seconds...")
                     time.sleep(delay)
                 else:
                     logging.error(f"Daily sync failed after {max_retries} attempts. Giving up.")
                     raise
+
+    def _sync_resource_in_batches(self, resource, factory, fetcher, db, batch_pages=20):
+        """Process a single resource from its checkpoint to the latest page in batches."""
+        params = db.collection('params')
+        doc = params.get(f'sync_{resource}') or {}
+        checkpoint = {
+            'event_uuid': doc.get('event_uuid'),
+            'page': doc.get('page', 0) or 0,
+            'updated': doc.get('updated'),
+        }
+
+        logging.info(f"[{resource}] starting from checkpoint: {checkpoint}")
+
+        batch_index = 0
+        # Resume from the stored checkpoint page directly. The checkpoint page
+        # always points at the page containing the checkpoint UUID, so we never
+        # need the (unreliable) binary search and never loop forever.
+        start_page = checkpoint['page'] or None
+        while True:
+            batch_index += 1
+            batch = factory.collect_batch(
+                resource, checkpoint, batch_pages=batch_pages, start_page=start_page,
+            )
+
+            # Upsert / delete this batch's events (idempotent).
+            fetcher.process_events({resource: batch.result}, db)
+
+            # Advance the checkpoint to the entry with the latest `updated`
+            # timestamp in this batch. Fall back to the previous checkpoint so
+            # we never lose the resume point on an empty batch.
+            new_uuid = batch.new_checkpoint_uuid or checkpoint['event_uuid']
+            new_updated = batch.new_checkpoint_updated or checkpoint.get('updated')
+            new_page = batch.next_page
+
+            params.update({
+                '_key': f'sync_{resource}',
+                'event_uuid': new_uuid,
+                'page': new_page,
+                'updated': new_updated,
+                'last_sync': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
+
+            logging.info(
+                f"[{resource}] batch {batch_index}: {batch.summary()} "
+                f"-> checkpoint page={new_page}, uuid={new_uuid}"
+            )
+
+            if batch.reached_end:
+                logging.info(f"[{resource}] reached latest page; done after {batch_index} batch(es).")
+                break
+
+            checkpoint = {
+                'event_uuid': new_uuid,
+                'page': new_page,
+                'updated': new_updated,
+            }
+            start_page = batch.next_page
 
     def _run_sleep(self):
         """Sleep before next daily sync cycle."""

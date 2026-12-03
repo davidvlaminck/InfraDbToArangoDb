@@ -25,6 +25,22 @@ class EventCollectionResult:
         return f"creations={len(self.creations)}, modifications={len(self.modifications)}, deletions={len(self.deletions)}"
 
 
+@dataclass
+class BatchCollectionResult:
+    """Result of collecting a single batch of feed pages."""
+    result: EventCollectionResult
+    next_page: int
+    new_checkpoint_uuid: Optional[str]
+    new_checkpoint_updated: Optional[str]
+    reached_end: bool
+
+    def summary(self) -> str:
+        return (
+            f"{self.result.summary()}, next_page={self.next_page}, "
+            f"checkpoint={self.new_checkpoint_uuid}, reached_end={self.reached_end}"
+        )
+
+
 class FeedEventCollector:
     """Collects feed events for a resource from checkpoint to latest."""
 
@@ -103,7 +119,136 @@ class FeedEventCollector:
         logging.info(f"  Collected events for {feed_name}: {result.summary()} (pages={pages_processed}, total_entries={total_entries})")
         return result
 
-    def _process_feed_page(self, feed_page, checkpoint_event_uuid: Optional[str]) -> tuple[set, set, set]:
+    def collect_batch(
+        self,
+        feed_name: str,
+        checkpoint_event_uuid: Optional[str],
+        checkpoint_page: int = 0,
+        batch_pages: int = 20,
+        checkpoint_updated: Optional[str] = None,
+        start_page: Optional[int] = None,
+    ) -> BatchCollectionResult:
+        """
+        Collect a single window of up to ``batch_pages`` feed pages.
+
+        Pages are fetched in increasing page-number order (newest -> oldest).
+        When ``start_page`` is given the batch resumes from that exact page and
+        the checkpoint UUID/timestamp is only used to skip already-processed
+        entries on the first page. Otherwise the start page is resolved from the
+        checkpoint via :meth:`FeedproxyPagination.get_page_range`.
+
+        The new checkpoint is the entry with the latest ``updated`` timestamp
+        among all entries processed in this batch, so a crash mid-batch
+        reprocesses at most ``batch_pages`` pages on the next run.
+
+        Args:
+            feed_name: Name of the feed (e.g. 'assets', 'agents').
+            checkpoint_event_uuid: Event UUID to start after (exclusive), or None.
+            checkpoint_page: Page number from the stored checkpoint.
+            batch_pages: Maximum number of pages to collect in this batch.
+            checkpoint_updated: The ``updated`` timestamp of the checkpoint
+                entry, used to skip already-processed entries when the
+                checkpoint is mid-page.
+            start_page: Explicit page to start from. When provided, binary
+                search is skipped and this page is used directly.
+
+        Returns:
+            BatchCollectionResult with the collected events, the next page to
+            resume from, the new checkpoint UUID/timestamp and whether the end
+            of the feed was reached.
+        """
+        latest_page = self.pagination._get_latest_page(feed_name)
+        if start_page is not None:
+            resolved_start = start_page
+        elif checkpoint_event_uuid:
+            page_range = self.pagination.get_page_range(
+                feed_name=feed_name,
+                checkpoint_event_uuid=checkpoint_event_uuid,
+                checkpoint_page=checkpoint_page,
+            )
+            resolved_start = page_range.start_page
+        else:
+            resolved_start = latest_page
+
+        end_page = min(resolved_start + batch_pages - 1, latest_page)
+        reached_end = end_page >= latest_page
+
+        logging.info(
+            f"  Collecting batch for {feed_name}: pages {resolved_start}..{end_page} "
+            f"(latest={latest_page})"
+        )
+
+        creations = set()
+        modifications = set()
+        deletions = set()
+
+        latest_uuid: Optional[str] = None
+        latest_updated: Optional[str] = None
+        pages_processed = 0
+
+        for page_num, feed_page in self.pagination.iterate_pages(
+            feed_name=feed_name,
+            start_page=resolved_start,
+            end_page=end_page,
+        ):
+            pages_processed += 1
+            page_creations, page_modifications, page_deletions = self._process_feed_page(
+                feed_page,
+                checkpoint_event_uuid if pages_processed == 1 else None,
+                checkpoint_updated if pages_processed == 1 else None,
+            )
+            creations.update(page_creations)
+            modifications.update(page_modifications)
+            deletions.update(page_deletions)
+
+            page_uuid, page_updated = self._latest_entry_on_page(feed_page)
+            if page_uuid is not None and self._is_newer(page_updated, latest_updated):
+                latest_uuid = page_uuid
+                latest_updated = page_updated
+
+        next_page = end_page + 1
+        result = EventCollectionResult(
+            creations=creations,
+            modifications=modifications,
+            deletions=deletions,
+        )
+        batch = BatchCollectionResult(
+            result=result,
+            next_page=next_page,
+            new_checkpoint_uuid=latest_uuid,
+            new_checkpoint_updated=latest_updated,
+            reached_end=reached_end,
+        )
+        logging.info(f"  Collected batch for {feed_name}: {batch.summary()} (pages={pages_processed})")
+        return batch
+
+    @staticmethod
+    def _latest_entry_on_page(feed_page) -> tuple[Optional[str], Optional[str]]:
+        """Return the (id, updated) of the entry with the latest ``updated`` timestamp."""
+        latest_uuid: Optional[str] = None
+        latest_updated: Optional[str] = None
+        for entry in feed_page.entries or []:
+            updated = getattr(entry, "updated", None)
+            if FeedEventCollector._is_newer(updated, latest_updated):
+                latest_uuid = entry.id
+                latest_updated = updated
+        return latest_uuid, latest_updated
+
+    @staticmethod
+    def _is_newer(candidate: Optional[str], current: Optional[str]) -> bool:
+        """Return True if ``candidate`` is a newer timestamp than ``current``."""
+        if candidate is None:
+            return False
+        if current is None:
+            return True
+        return candidate > current
+
+    def _process_feed_page(
+        self,
+        feed_page,
+        checkpoint_event_uuid: Optional[str],
+        checkpoint_updated: Optional[str] = None,
+    ) -> tuple[set, set, set]:
         """Process a single feed page and extract UUIDs by event type."""
         creations = set()
         modifications = set()
@@ -113,8 +258,7 @@ class FeedEventCollector:
             return creations, modifications, deletions
 
         # Determine checkpoint updated timestamp (if checkpoint present on this page)
-        checkpoint_updated = None
-        if checkpoint_event_uuid:
+        if checkpoint_updated is None and checkpoint_event_uuid:
             for entry in feed_page.entries:
                 if entry.id == checkpoint_event_uuid:
                     checkpoint_updated = getattr(entry, 'updated', None)
@@ -269,3 +413,21 @@ class FeedEventCollectorFactory:
             )
 
         return results
+
+    def collect_batch(
+        self,
+        feed_name: str,
+        checkpoint: dict,
+        batch_pages: int = 20,
+        start_page: Optional[int] = None,
+    ):
+        """Collect a single batch for one resource using its stored checkpoint."""
+        collector = self.create_collector(feed_name)
+        return collector.collect_batch(
+            feed_name=feed_name,
+            checkpoint_event_uuid=checkpoint.get('event_uuid'),
+            checkpoint_page=checkpoint.get('page', 0) or 0,
+            batch_pages=batch_pages,
+            checkpoint_updated=checkpoint.get('updated'),
+            start_page=start_page,
+        )
