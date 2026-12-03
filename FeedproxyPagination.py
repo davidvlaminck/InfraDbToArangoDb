@@ -52,50 +52,22 @@ class FeedproxyPagination:
         raise RuntimeError(f"Checkpoint not found for {feed_name}; refusing full resync")
 
     def _get_latest_page(self, feed_name: str) -> int:
-        """Find the actual last page number via binary search."""
-        import time
-        
-        # First, find an upper bound that returns 400/out of bounds
-        high = 1
-        while True:
-            try:
-                self.eminfra_client.feed_service.get_feedproxy_page(
-                    feed_name=feed_name,
-                    page_num=high,
-                    page_size=100
-                )
-                high *= 2
-            except Exception as e:
-                if 'out of bounds' in str(e) or '400' in str(e):
+        """Find the actual last (most recent) page number via the feed base URL."""
+        try:
+            json_dict = self.eminfra_client.feed_service.requester.get(f"feedproxy/feed/{feed_name}").json()
+            self_href = None
+            for link in json_dict.get('links', []):
+                if link.get('rel') == 'self':
+                    self_href = link.get('href')
                     break
-                # Other error, just use this as upper bound
-                break
-        
-        # Binary search between 1 and high-1
-        low = 1
-        last_valid = 1
-        while low <= high:
-            mid = (low + high) // 2
-            try:
-                feed_page = self.eminfra_client.feed_service.get_feedproxy_page(
-                    feed_name=feed_name,
-                    page_num=mid,
-                    page_size=100
-                )
-                if feed_page.entries:
-                    last_valid = mid
-                    low = mid + 1
-                else:
-                    high = mid - 1
-            except Exception as e:
-                if 'out of bounds' in str(e) or '400' in str(e):
-                    high = mid - 1
-                else:
-                    # Other error, treat as invalid
-                    high = mid - 1
-        
-        logging.info(f"  Last page for {feed_name}: {last_valid}")
-        return last_valid
+            if self_href:
+                # href like '/704833/100'
+                parts = self_href.strip('/').split('/')
+                if parts and parts[0].isdigit():
+                    return int(parts[0])
+        except Exception as e:
+            logging.warning(f"  Could not resolve latest page via base URL: {e}")
+            raise
 
     def _binary_search_checkpoint(self, feed_name: str, checkpoint_event_uuid: str, low: int, high: int) -> Optional[int]:
         """
