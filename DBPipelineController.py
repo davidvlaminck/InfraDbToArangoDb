@@ -207,63 +207,78 @@ class DBPipelineController:
 
         resources = ['assets', 'agents', 'assetrelaties', 'betrokkenerelaties']
 
-        # Get checkpoints from params collection
-        db = self.factory.create_connection()
-        params = db.collection('params')
-        checkpoints = {}
-        for resource in resources:
-            doc = params.get(f'sync_{resource}')
-            if doc:
-                checkpoints[resource] = {'event_uuid': doc.get('event_uuid'), 'page': doc.get('page')}
+        for attempt in range(1, max_retries + 1):
+            try:
+                logging.info(f"Daily sync attempt {attempt}/{max_retries}")
 
-        logging.info(f"Starting daily sync for resources: {resources}")
-        logging.info(f"Checkpoints: {checkpoints}")
+                # Get checkpoints from params collection
+                db = self.factory.create_connection()
+                params = db.collection('params')
+                checkpoints = {}
+                for resource in resources:
+                    doc = params.get(f'sync_{resource}')
+                    if doc:
+                        checkpoints[resource] = {'event_uuid': doc.get('event_uuid'), 'page': doc.get('page')}
 
-        # Collect events from checkpoint to latest
-        pagination = FeedproxyPagination(self.eminfra_client)
-        factory = FeedEventCollectorFactory(self.eminfra_client, pagination)
-        results = factory.collect_all(checkpoints, resources=resources)
+                logging.info(f"Starting daily sync for resources: {resources}")
+                logging.info(f"Checkpoints: {checkpoints}")
 
-        # Log results summary
-        total_creations = total_modifications = total_deletions = 0
-        for resource, result in results.items():
-            total_creations += len(result.creations)
-            total_modifications += len(result.modifications)
-            total_deletions += len(result.deletions)
-            logging.info(f"  {resource}: {result.summary()}")
+                # Collect events from checkpoint to latest
+                pagination = FeedproxyPagination(self.eminfra_client)
+                factory = FeedEventCollectorFactory(self.eminfra_client, pagination)
+                results = factory.collect_all(checkpoints, resources=resources)
 
-        logging.info(f"Total: creations={total_creations}, modifications={total_modifications}, deletions={total_deletions}")
+                # Log results summary
+                total_creations = total_modifications = total_deletions = 0
+                for resource, result in results.items():
+                    total_creations += len(result.creations)
+                    total_modifications += len(result.modifications)
+                    total_deletions += len(result.deletions)
+                    logging.info(f"  {resource}: {result.summary()}")
 
-        # Fetch objects and upsert into ArangoDB
-        fetcher = SyncBatchFetcher(
-            self.factory,
-            self.eminfra_client,
-            self.emson_client,
-            batch_size=batch_size,
-            max_workers=10,
-        )
-        fetcher.process_events(results, db)
+                logging.info(f"Total: creations={total_creations}, modifications={total_modifications}, deletions={total_deletions}")
 
-        # Update checkpoints to latest event UUIDs
-        pagination = FeedproxyPagination(self.eminfra_client)
-        for resource in resources:
-            latest_page = pagination._get_latest_page(resource)
-            if latest_page:
-                feed_page = self.eminfra_client.feed_service.get_feedproxy_page(
-                    feed_name=resource, page_num=latest_page, page_size=100
+                # Fetch objects and upsert into ArangoDB
+                fetcher = SyncBatchFetcher(
+                    self.factory,
+                    self.eminfra_client,
+                    self.emson_client,
+                    batch_size=batch_size,
+                    max_workers=10,
                 )
-                if feed_page.entries:
-                    latest_uuid = feed_page.entries[0].id
-                    params.update({
-                        '_key': f'sync_{resource}',
-                        'event_uuid': latest_uuid,
-                        'page': latest_page,
-                        'last_sync': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    })
-                    logging.info(f"Updated checkpoint for {resource}: page={latest_page}, uuid={latest_uuid}")
+                fetcher.process_events(results, db)
 
-        logging.info("Daily sync complete. Transitioning to CREATE_DERIVED_DATA.")
-        set_db_step(self.pipeline_connection, step=DBStep.CREATE_DERIVED_DATA)
+                # Update checkpoints to latest event UUIDs
+                pagination = FeedproxyPagination(self.eminfra_client)
+                for resource in resources:
+                    latest_page = pagination._get_latest_page(resource)
+                    if latest_page:
+                        feed_page = self.eminfra_client.feed_service.get_feedproxy_page(
+                            feed_name=resource, page_num=latest_page, page_size=100
+                        )
+                        if feed_page.entries:
+                            latest_uuid = feed_page.entries[0].id
+                            params.update({
+                                '_key': f'sync_{resource}',
+                                'event_uuid': latest_uuid,
+                                'page': latest_page,
+                                'last_sync': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            })
+                            logging.info(f"Updated checkpoint for {resource}: page={latest_page}, uuid={latest_uuid}")
+
+                logging.info("Daily sync complete. Transitioning to CREATE_DERIVED_DATA.")
+                set_db_step(self.pipeline_connection, step=DBStep.CREATE_DERIVED_DATA)
+                return
+
+            except Exception as e:
+                delay = retry_base_delay * (2 ** (attempt - 1))
+                logging.error(f"Daily sync attempt {attempt} failed: {e}")
+                if attempt < max_retries:
+                    logging.info(f"Retrying in {delay:.1f} seconds...")
+                    time.sleep(delay)
+                else:
+                    logging.error(f"Daily sync failed after {max_retries} attempts. Giving up.")
+                    raise
 
     def _run_backup(self):
         import subprocess, sys
