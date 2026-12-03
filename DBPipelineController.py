@@ -112,12 +112,12 @@ class DBPipelineController:
                 elif current_step == DBStep.CREATE_DERIVED_DATA:
                     logging.info("[7] Creating derived data (instal roots, technieken)...")
                     self._run_create_derived_data()
-                elif current_step == DBStep.SLEEP:
-                    logging.info("[8] Sleeping before next sync cycle...")
-                    self._run_sleep()
                 elif current_step == DBStep.CREATE_BACKUP:
                     logging.info("[8] Creating backup...")
                     self._run_backup()
+                elif current_step == DBStep.SLEEP:
+                    logging.info("[9] Sleeping before next sync cycle...")
+                    self._run_sleep()
                 elif current_step == DBStep.STOP:
                     logging.info("[9] Stopping...")
                     # Add finished_at document to params collection
@@ -188,7 +188,7 @@ class DBPipelineController:
         logging.info("[7] Adding additional assets/attributes, for example root elements")
         db = self.factory.create_connection()
         self._add_additional_content(db)
-        set_db_step(self.pipeline_connection, step=DBStep.SLEEP)
+        set_db_step(self.pipeline_connection, step=DBStep.CREATE_BACKUP)
 
     def _run_capture_checkpoints(self):
         """Capture feedproxy checkpoints before initial fill."""
@@ -302,7 +302,7 @@ class DBPipelineController:
         import subprocess, sys
         script = Path(__file__).parent / "scripts" / "backup_arangodb.py"
         subprocess.run([sys.executable, str(script)], check=True)
-        set_db_step(self.pipeline_connection, step=DBStep.STOP)
+        set_db_step(self.pipeline_connection, step=DBStep.SLEEP)
 
     def _add_additional_content(self, db):
         self._create_instal_root_assets(db)

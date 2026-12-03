@@ -13,9 +13,9 @@ class DBStep(Enum):
     APPLY_CONSTRAINTS      = "5_apply_constraints"          # Enforce schema/data rules
     DAILY_SYNC             = "6_daily_sync"                 # Daily feedproxy sync loop
     CREATE_DERIVED_DATA    = "7_create_derived_data"        # Create derived data (instal roots, technieken)
-    SLEEP                  = "8_sleep"                      # Sleep before next daily sync cycle
-    CREATE_BACKUP          = "9_create_backup"              # Create ArangoDB backup
-    STOP                   = "10_stop"                     # Stopping
+    CREATE_BACKUP          = "8_create_backup"              # Create ArangoDB backup
+    SLEEP                  = "9_sleep"                      # Sleep before next daily sync cycle
+    STOP                   = "10_stop"                      # Stopping
 
 
 @unique
