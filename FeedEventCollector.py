@@ -88,17 +88,6 @@ class FeedEventCollector:
             entry_count = len(feed_page.entries) if feed_page.entries else 0
             total_entries += entry_count
             logging.info(f"    Page {page_num}: {entry_count} entries (cumulative: {total_entries})")
-            # Debug: dump full page to JSON file
-            try:
-                import json as _json
-                dump_path = f"/tmp/kilo/feed_page_{feed_name}_{page_num}.json"
-                import os
-                os.makedirs("/tmp/kilo", exist_ok=True)
-                with open(dump_path, "w", encoding="utf-8") as f:
-                    _json.dump(feed_page, f, default=lambda o: getattr(o, "__dict__", str(o)), indent=2, ensure_ascii=False)
-                logging.info(f"    Dumped page to {dump_path}")
-            except Exception as e:
-                logging.warning(f"    Failed to dump page: {e}")
             page_creations, page_modifications, page_deletions = self._process_feed_page(
                 feed_page, checkpoint_event_uuid if pages_processed == 1 else None
             )
