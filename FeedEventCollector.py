@@ -165,7 +165,7 @@ class FeedEventCollector:
         if not isinstance(content, dict):
             return set()
         uuids = None
-        for key in ('uuids', 'uuid', 'aim-ids', 'ids', 'resource-uuids', 'object-uuids'):
+        for key in ('uuids', 'agent-uuids', 'betrokkene-relatie-uuids', 'relation-uuids', 'asset-uuids'):
             if key in content:
                 uuids = content.get(key)
                 break

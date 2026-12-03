@@ -95,7 +95,9 @@ class SyncBatchFetcher:
         obj.pop('_key', None)
 
         uri = obj.get('@id', '')
-        uuid_val = obj.get('uuid') or uri
+        uuid_val = obj.get('uuid')
+        if not uuid_val and uri:
+            uuid_val = uri.rstrip('/').split('/')[-1][:36]
 
         if resource == 'assets':
             obj['_key'] = uuid_val[:8] if uuid_val else ''
