@@ -111,6 +111,9 @@ class DBPipelineController:
                 elif current_step == DBStep.CREATE_DERIVED_DATA:
                     logging.info("[7] Creating derived data (instal roots, technieken)...")
                     self._run_create_derived_data()
+                elif current_step == DBStep.SLEEP:
+                    logging.info("[8] Sleeping before next sync cycle...")
+                    self._run_sleep()
                 elif current_step == DBStep.CREATE_BACKUP:
                     logging.info("[8] Creating backup...")
                     self._run_backup()
@@ -181,10 +184,10 @@ class DBPipelineController:
         set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
 
     def _run_create_derived_data(self):
-        logging.info("[5] Adding additional assets/attributes, for example root elements")
+        logging.info("[7] Adding additional assets/attributes, for example root elements")
         db = self.factory.create_connection()
         self._add_additional_content(db)
-        set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
+        set_db_step(self.pipeline_connection, step=DBStep.SLEEP)
 
     def _run_capture_checkpoints(self):
         """Capture feedproxy checkpoints before initial fill."""
@@ -279,6 +282,15 @@ class DBPipelineController:
                 else:
                     logging.error(f"Daily sync failed after {max_retries} attempts. Giving up.")
                     raise
+
+    def _run_sleep(self):
+        """Sleep before next daily sync cycle."""
+        sync_settings = self.get_sync_settings()
+        interval_hours = sync_settings.get("interval_hours", 24)
+        sleep_seconds = interval_hours * 3600
+        logging.info(f"[8] Sleeping {interval_hours}h ({sleep_seconds}s) before next daily sync.")
+        time.sleep(sleep_seconds)
+        set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
 
     def _run_backup(self):
         import subprocess, sys
