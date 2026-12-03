@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Iterator, Optional
 from dataclasses import dataclass
@@ -71,6 +72,17 @@ class FeedEventCollector:
             entry_count = len(feed_page.entries) if feed_page.entries else 0
             total_entries += entry_count
             logging.info(f"    Page {page_num}: {entry_count} entries (cumulative: {total_entries})")
+            # Debug: dump full page to JSON file
+            try:
+                import json as _json
+                dump_path = f"/tmp/kilo/feed_page_{feed_name}_{page_num}.json"
+                import os
+                os.makedirs("/tmp/kilo", exist_ok=True)
+                with open(dump_path, "w", encoding="utf-8") as f:
+                    _json.dump(feed_page, f, default=lambda o: getattr(o, "__dict__", str(o)), indent=2, ensure_ascii=False)
+                logging.info(f"    Dumped page to {dump_path}")
+            except Exception as e:
+                logging.warning(f"    Failed to dump page: {e}")
             page_creations, page_modifications, page_deletions = self._process_feed_page(
                 feed_page, checkpoint_event_uuid if pages_processed == 1 else None
             )
@@ -100,21 +112,71 @@ class FeedEventCollector:
         if not feed_page.entries:
             return creations, modifications, deletions
 
+        # Determine checkpoint updated timestamp (if checkpoint present on this page)
+        checkpoint_updated = None
+        if checkpoint_event_uuid:
+            for entry in feed_page.entries:
+                if entry.id == checkpoint_event_uuid:
+                    checkpoint_updated = getattr(entry, 'updated', None)
+                    break
+
         for entry in feed_page.entries:
-            # Skip entries before checkpoint (only on first page)
+            # Skip the checkpoint entry itself
             if checkpoint_event_uuid and entry.id == checkpoint_event_uuid:
                 continue
 
+            # Only process entries more recent than the checkpoint
+            if checkpoint_updated is not None:
+                entry_updated = getattr(entry, 'updated', None)
+                if entry_updated is not None and not (entry_updated > checkpoint_updated):
+                    continue
+
+            resource_uuids = self._extract_resource_uuids(entry)
             event_type = self._classify_event(entry)
 
+            target = None
             if event_type == 'creation':
-                creations.add(entry.id)
+                target = creations
             elif event_type == 'modification':
-                modifications.add(entry.id)
+                target = modifications
             elif event_type == 'deletion':
-                deletions.add(entry.id)
+                target = deletions
+
+            if target is not None:
+                target.update(resource_uuids)
 
         return creations, modifications, deletions
+
+    def _extract_resource_uuids(self, entry) -> set[str]:
+        content = entry.content
+        if hasattr(content, '__dict__'):
+            content = content.__dict__
+        if isinstance(content, str):
+            try:
+                content = json.loads(content)
+            except (json.JSONDecodeError, TypeError):
+                return set()
+        if isinstance(content, dict):
+            content = content.get('value', content)
+        if hasattr(content, '__dict__'):
+            content = content.__dict__
+        if isinstance(content, dict):
+            content = content.get('value', content) if 'value' in content else content
+        if not isinstance(content, dict):
+            return set()
+        uuids = None
+        for key in ('uuids', 'uuid', 'aim-ids', 'ids', 'resource-uuids', 'object-uuids'):
+            if key in content:
+                uuids = content.get(key)
+                break
+        if uuids is None:
+            for v in content.values():
+                if isinstance(v, list) and v and all(isinstance(x, str) and '-' in x for x in v):
+                    uuids = v
+                    break
+        if not isinstance(uuids, (list, tuple, set)):
+            return set()
+        return {u[:36] for u in uuids if isinstance(u, str)}
 
     def _classify_event(self, entry) -> str:
         """
