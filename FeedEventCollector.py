@@ -59,7 +59,6 @@ class FeedEventCollector:
         creations = set()
         modifications = set()
         deletions = set()
-        seen_uuids = set()  # For deduplication
 
         pages_processed = 0
         total_entries = 0
@@ -76,19 +75,9 @@ class FeedEventCollector:
                 feed_page, checkpoint_event_uuid if pages_processed == 1 else None
             )
 
-            # Deduplicate across pages
-            for uuid in page_creations:
-                if uuid not in seen_uuids:
-                    creations.add(uuid)
-                    seen_uuids.add(uuid)
-            for uuid in page_modifications:
-                if uuid not in seen_uuids:
-                    modifications.add(uuid)
-                    seen_uuids.add(uuid)
-            for uuid in page_deletions:
-                if uuid not in seen_uuids:
-                    deletions.add(uuid)
-                    seen_uuids.add(uuid)
+            creations.update(page_creations)
+            modifications.update(page_modifications)
+            deletions.update(page_deletions)
 
             if pages_processed % 50 == 0:
                 logging.info(f"    Processed {pages_processed} pages...")
@@ -140,6 +129,8 @@ class FeedEventCollector:
             entry_type = str(entry._type).upper()
             if entry_type == 'RELATIE_VERWIJDERD':
                 return 'deletion'
+            else:
+                return 'modification'
 
         # Default to modification (will be upserted with overwrite=True)
         return 'modification'
