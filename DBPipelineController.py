@@ -1,5 +1,6 @@
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import datetime
 from zoneinfo import ZoneInfo
@@ -226,22 +227,8 @@ class DBPipelineController:
                 logging.info(f"Starting daily sync for resources: {resources}")
                 logging.info(f"Checkpoints: {checkpoints}")
 
-                # Collect events from checkpoint to latest
                 pagination = FeedproxyPagination(self.eminfra_client)
                 factory = FeedEventCollectorFactory(self.eminfra_client, pagination)
-                results = factory.collect_all(checkpoints, resources=resources)
-
-                # Log results summary
-                total_creations = total_modifications = total_deletions = 0
-                for resource, result in results.items():
-                    total_creations += len(result.creations)
-                    total_modifications += len(result.modifications)
-                    total_deletions += len(result.deletions)
-                    logging.info(f"  {resource}: {result.summary()}")
-
-                logging.info(f"Total: creations={total_creations}, modifications={total_modifications}, deletions={total_deletions}")
-
-                # Fetch objects and upsert into ArangoDB
                 fetcher = SyncBatchFetcher(
                     self.factory,
                     self.eminfra_client,
@@ -249,7 +236,26 @@ class DBPipelineController:
                     batch_size=batch_size,
                     max_workers=10,
                 )
-                fetcher.process_events(results, db)
+
+                # Phase 1: assets + agents (parallel)
+                phase1_resources = ['assets', 'agents']
+                logging.info("Phase 1: syncing assets + agents")
+                phase1_checkpoints = {r: checkpoints.get(r, {}) for r in phase1_resources}
+                phase1_results = factory.collect_all(phase1_checkpoints, resources=phase1_resources)
+                for resource, result in phase1_results.items():
+                    logging.info(f"  {resource}: {result.summary()}")
+                fetcher.process_events(phase1_results, db)
+
+                # Phase 2: assetrelaties + betrokkenerelaties (parallel, after phase 1)
+                phase2_resources = ['assetrelaties', 'betrokkenerelaties']
+                logging.info("Phase 2: syncing assetrelaties + betrokkenerelaties")
+                phase2_checkpoints = {r: checkpoints.get(r, {}) for r in phase2_resources}
+                phase2_results = factory.collect_all(phase2_checkpoints, resources=phase2_resources)
+                for resource, result in phase2_results.items():
+                    logging.info(f"  {resource}: {result.summary()}")
+                fetcher.process_events(phase2_results, db)
+
+                results = {**phase1_results, **phase2_results}
 
                 # Update checkpoints to latest event UUIDs
                 pagination = FeedproxyPagination(self.eminfra_client)
