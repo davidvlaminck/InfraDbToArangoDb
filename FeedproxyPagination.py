@@ -49,7 +49,7 @@ class FeedproxyPagination:
                 return FeedPageRange(start_page=found_page, end_page=latest_page, checkpoint_event_uuid=checkpoint_event_uuid)
 
         logging.warning(f"  Checkpoint not found in expected range for {feed_name}, syncing from latest event")
-        return FeedPageRange(start_page=1, end_page=latest_page, checkpoint_event_uuid=checkpoint_event_uuid)
+        raise RuntimeError(f"Checkpoint not found for {feed_name}; refusing full resync")
 
     def _get_latest_page(self, feed_name: str) -> int:
         """Find the actual last page number via binary search."""
@@ -131,6 +131,10 @@ class FeedproxyPagination:
                 page_first_event = feed_page.entries[0].id
 
                 if page_first_event == checkpoint_event_uuid:
+                    return mid
+
+                # Broaden: checkpoint may be any entry on the page
+                if any(e.id == checkpoint_event_uuid for e in feed_page.entries):
                     return mid
 
                 if self._is_event_newer(page_first_event, checkpoint_event_uuid):
