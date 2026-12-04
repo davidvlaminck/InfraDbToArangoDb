@@ -87,12 +87,30 @@ class SyncBatchFetcher:
             logging.info(f"    Upserting {len(transformed)} {resource} documents into ArangoDB (overwrite=True)")
             collection.import_bulk(transformed, overwrite=True)
 
+    @staticmethod
+    def _normalize_keys(obj: dict) -> dict:
+        """Normalize keys: remove namespace prefix, replace '.' with '_'."""
+        if not isinstance(obj, dict):
+            return obj
+        result = {}
+        for k, v in obj.items():
+            colon = k.find(':')
+            clean_key = k[colon + 1:] if colon != -1 else k
+            if '.' in clean_key:
+                clean_key = clean_key.replace('.', '_')
+            if isinstance(v, dict):
+                v = SyncBatchFetcher._normalize_keys(v)
+            elif isinstance(v, list):
+                v = [SyncBatchFetcher._normalize_keys(i) if isinstance(i, dict) else i for i in v]
+            result[clean_key] = v
+        return result
+
     def _to_arango_doc(self, resource: str, raw: dict) -> Optional[dict]:
         """Transform raw API response into ArangoDB document with _key and uuid fields."""
         if not raw:
             return None
 
-        obj = dict(raw)
+        obj = self._normalize_keys(dict(raw))
         obj.pop('_key', None)
 
         uri = obj.get('@id', '')
@@ -109,9 +127,31 @@ class SyncBatchFetcher:
         elif resource == 'assetrelaties':
             obj['_key'] = uri.split('/')[-1][:36] if uri else ''
             obj['uuid'] = uri.split('/')[-1][:36] if uri else ''
+            bron = obj.get('RelatieObject_bron', {})
+            doel = obj.get('RelatieObject_doel', {})
+            bron_id = bron.get('@id', '') if isinstance(bron, dict) else ''
+            doel_id = doel.get('@id', '') if isinstance(doel, dict) else ''
+            if bron_id:
+                obj['_from'] = 'assets/' + bron_id.split('/')[-1][:36]
+            if doel_id:
+                obj['_to'] = 'assets/' + doel_id.split('/')[-1][:36]
         elif resource == 'betrokkenerelaties':
             obj['_key'] = uri.split('/')[-1][:36] if uri else ''
             obj['uuid'] = uri.split('/')[-1][:36] if uri else ''
+            bron = obj.get('RelatieObject_bron', {})
+            doel = obj.get('RelatieObject_doel', {})
+            bron_id = bron.get('@id', '') if isinstance(bron, dict) else ''
+            doel_id = doel.get('@id', '') if isinstance(doel, dict) else ''
+            bron_type = bron.get('@type', '') if isinstance(bron, dict) else ''
+            if bron_id:
+                if bron_type == 'http://purl.org/dc/terms/Agent':
+                    obj['_from'] = 'agents/' + bron_id.split('/')[-1][:13]
+                else:
+                    obj['_from'] = 'assets/' + bron_id.split('/')[-1][:36]
+            if doel_id:
+                obj['_to'] = 'agents/' + doel_id.split('/')[-1][:13]
+            if 'HeeftBetrokkene_rol' in obj and '/' in obj['HeeftBetrokkene_rol']:
+                obj['rol'] = obj['HeeftBetrokkene_rol'].split('/')[-1]
 
         # Ensure isActief defaults
         if 'AIMDBStatus_isActief' not in obj:
