@@ -32,50 +32,102 @@ class SyncBatchFetcher:
             db: ArangoDB database connection
         """
         for resource, result in results.items():
-            # Upsert creations + modifications
-            uuids = result.creations | result.modifications
-            if uuids:
-                logging.info(f"  Upserting {len(uuids)} {resource} objects (creations={len(result.creations)}, modifications={len(result.modifications)})")
-                self._upsert_resource(resource, uuids, db)
-
-            # Process deletions
+            # Deletions: process directly without fetching from the source API.
+            # This covers RELATIE_VERWIJDERD events where the resource no longer exists.
             if result.deletions:
                 logging.info(f"  Processing {len(result.deletions)} {resource} deletions")
                 self._process_deletions(resource, result.deletions, db)
 
+            # Upsert creations + modifications
+            uuids = result.creations | result.modifications
+            if uuids:
+                logging.info(f"  Upserting {len(uuids)} {resource} objects (creations={len(result.creations)}, modifications={len(result.modifications)})")
+                # Relations may reference resources already removed in the source;
+                # missing UUIDs are silently ignored rather than raising or deleting.
+                ignore_missing = resource in ('assetrelaties', 'betrokkenerelaties')
+                missing_uuids = self._upsert_resource(resource, uuids, db, ignore_missing=ignore_missing)
+                if missing_uuids and not ignore_missing:
+                    # Missing assets/agents is an error: do not silently finish with inconsistent data
+                    missing_list = ', '.join(sorted(missing_uuids))
+                    raise RuntimeError(
+                        f"{len(missing_uuids)} {resource} UUIDs not found in source: {missing_list}"
+                    )
+
+    @staticmethod
+    def _uuid_from_uri(uri: str) -> str:
+        """Extract a 36-char UUID from a resource URI (handles both / and # separators)."""
+        if not uri:
+            return ''
+        segment = uri.rstrip('/').split('/')[-1].split('#')[-1]
+        return segment[:36]
+
     # -----------------------
     # Upsert path
     # -----------------------
-    def _upsert_resource(self, resource: str, uuids: set[str], db):
-        """Fetch objects by UUID in batches and upsert into ArangoDB."""
+    def _upsert_resource(self, resource: str, uuids: set[str], db, ignore_missing: bool = False) -> set[str]:
+        """Fetch objects by UUID in batches and upsert into ArangoDB.
+
+        Returns the set of UUIDs that were not found in the source API.
+        """
+        all_missing: set[str] = set()
         for batch in chunk_uuids(uuids, self.batch_size):
-            docs = self._fetch_batch(resource, batch)
+            docs, missing = self._fetch_batch(resource, batch, ignore_missing=ignore_missing)
+            all_missing.update(missing)
             if docs:
                 self._import_bulk(resource, docs, db)
+        return all_missing
 
-    def _fetch_batch(self, resource: str, uuids: list[str]) -> list[dict]:
-        """Fetch objects by UUID in a single search request (supports multi-UUID filter with ASC ordering)."""
+    def _fetch_batch(self, resource: str, uuids: list[str], ignore_missing: bool = False) -> tuple[list[dict], set[str]]:
+        """Fetch objects by UUID in a single search request.
+
+        Returns (docs, missing_uuids). For agents, uses the eminfra client
+        (core/api/otl/agents/search); for all other resources, uses the emson
+        client (api/otl/{resource}/search).
+        """
         try:
-            cursor, items = next(
-                self.emson_client.get_resource_by_cursor(
-                    resource,
-                    page_size=min(self.batch_size, len(uuids)),
-                    filters={'uuid': uuids},
-                    order_by_direction='ASC',
+            if resource == 'agents':
+                _cursor, items = next(
+                    self.eminfra_client.get_resource_by_cursor(
+                        'agents',
+                        page_size=min(self.batch_size, len(uuids)),
+                        filters={'uuid': uuids},
+                    )
                 )
-            )
+            else:
+                _cursor, items = next(
+                    self.emson_client.get_resource_by_cursor(
+                        resource,
+                        page_size=min(self.batch_size, len(uuids)),
+                        filters={'uuid': uuids},
+                        order_by_direction='ASC',
+                    )
+                )
             fetched = len(items) if items else 0
-            logging.info(f"    Fetched {fetched}/{len(uuids)} {resource} objects from EMSON")
-            if fetched < len(uuids):
-                missing = len(uuids) - fetched
-                logging.warning(f"    {missing} {resource} UUIDs not found in EMSON response")
-            return items or []
+            logging.info(f"    Fetched {fetched}/{len(uuids)} {resource} objects from source")
+
+            # Determine which UUIDs were found in the response
+            found_uuids: set[str] = set()
+            for item in items or []:
+                uuid_val = item.get('uuid')
+                if not uuid_val:
+                    uri = item.get('@id', '')
+                    uuid_val = self._uuid_from_uri(uri)
+                if uuid_val:
+                    found_uuids.add(uuid_val)
+
+            missing_uuids = set(uuids) - found_uuids
+            if missing_uuids:
+                missing_list = ', '.join(sorted(missing_uuids))
+                logging.warning(
+                    f"    {len(missing_uuids)} {resource} UUIDs not found in source response: {missing_list}"
+                )
+            return items or [], missing_uuids
         except StopIteration:
             logging.warning(f"    No results returned for {len(uuids)} {resource} UUIDs")
-            return []
+            return [], set(uuids)
         except Exception as e:
             logging.error(f"Failed to fetch {resource} batch: {e}")
-            return []
+            return [], set(uuids)
 
     def _import_bulk(self, resource: str, docs: list[dict], db):
         """Upsert documents into ArangoDB collection."""
@@ -116,28 +168,31 @@ class SyncBatchFetcher:
         uri = obj.get('@id', '')
         uuid_val = obj.get('uuid')
         if not uuid_val and uri:
-            uuid_val = uri.rstrip('/').split('/')[-1][:36]
+            uuid_val = self._uuid_from_uri(uri)
 
         if resource == 'assets':
             obj['_key'] = uuid_val[:8] if uuid_val else ''
             obj['uuid'] = uuid_val
         elif resource == 'agents':
-            obj['_key'] = uri.split('/')[-1][:13] if uri else ''
-            obj['uuid'] = uri.split('/')[-1][:36] if uri else ''
+            agent_uuid = self._uuid_from_uri(uri)
+            obj['_key'] = agent_uuid[:13] if agent_uuid else ''
+            obj['uuid'] = agent_uuid
         elif resource == 'assetrelaties':
-            obj['_key'] = uri.split('/')[-1][:36] if uri else ''
-            obj['uuid'] = uri.split('/')[-1][:36] if uri else ''
+            rel_uuid = self._uuid_from_uri(uri)
+            obj['_key'] = rel_uuid[:36] if rel_uuid else ''
+            obj['uuid'] = rel_uuid
             bron = obj.get('RelatieObject_bron', {})
             doel = obj.get('RelatieObject_doel', {})
             bron_id = bron.get('@id', '') if isinstance(bron, dict) else ''
             doel_id = doel.get('@id', '') if isinstance(doel, dict) else ''
             if bron_id:
-                obj['_from'] = 'assets/' + bron_id.split('/')[-1][:36]
+                obj['_from'] = 'assets/' + self._uuid_from_uri(bron_id)
             if doel_id:
-                obj['_to'] = 'assets/' + doel_id.split('/')[-1][:36]
+                obj['_to'] = 'assets/' + self._uuid_from_uri(doel_id)
         elif resource == 'betrokkenerelaties':
-            obj['_key'] = uri.split('/')[-1][:36] if uri else ''
-            obj['uuid'] = uri.split('/')[-1][:36] if uri else ''
+            rel_uuid = self._uuid_from_uri(uri)
+            obj['_key'] = rel_uuid[:36] if rel_uuid else ''
+            obj['uuid'] = rel_uuid
             bron = obj.get('RelatieObject_bron', {})
             doel = obj.get('RelatieObject_doel', {})
             bron_id = bron.get('@id', '') if isinstance(bron, dict) else ''
@@ -145,11 +200,11 @@ class SyncBatchFetcher:
             bron_type = bron.get('@type', '') if isinstance(bron, dict) else ''
             if bron_id:
                 if bron_type == 'http://purl.org/dc/terms/Agent':
-                    obj['_from'] = 'agents/' + bron_id.split('/')[-1][:13]
+                    obj['_from'] = 'agents/' + self._uuid_from_uri(bron_id)[:13]
                 else:
-                    obj['_from'] = 'assets/' + bron_id.split('/')[-1][:36]
+                    obj['_from'] = 'assets/' + self._uuid_from_uri(bron_id)
             if doel_id:
-                obj['_to'] = 'agents/' + doel_id.split('/')[-1][:13]
+                obj['_to'] = 'agents/' + self._uuid_from_uri(doel_id)[:13]
             if 'HeeftBetrokkene_rol' in obj and '/' in obj['HeeftBetrokkene_rol']:
                 obj['rol'] = obj['HeeftBetrokkene_rol'].split('/')[-1]
 
