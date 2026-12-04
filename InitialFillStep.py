@@ -61,6 +61,10 @@ class InitialFillStep:
 
         self.max_group_attempts = max_group_attempts
 
+        # cumulative fill counters (persist across _insert_assets calls / pages)
+        self.total_assets_inserted = 0
+        self.asset_batch_counter = 0
+
         # resource handler registry
         self._resource_handlers: Dict[str, Callable[[Any, Iterable[Dict[str, Any]]], None]] = {
             ResourceEnum.assettypes.value: self._handle_assettypes,
@@ -618,21 +622,20 @@ class InitialFillStep:
         kopp_batch: List[Dict[str, Any]] = []
 
         unknown_type_uris = 0
-        total_inserted = 0
-        batch_counter = 0
 
         def flush_batches():
-            nonlocal total_inserted, batch_counter
             if docs_batch:
                 collection.import_bulk(docs_batch, overwrite=False, on_duplicate="update")
-                total_inserted += len(docs_batch)
-                batch_counter += 1
-                if batch_counter % 100 == 0:
+                self.total_assets_inserted += len(docs_batch)
+                self.asset_batch_counter += 1
+                if self.asset_batch_counter % 100 == 0:
                     try:
                         db_count = list(db.aql.execute("RETURN LENGTH(FOR a IN assets RETURN 1)"))[0]
-                        logging.info("  [progress] assets inserted so far: %d (batches=%d, db_count=%d)", total_inserted, batch_counter, db_count)
+                        logging.info("  [progress] assets inserted so far: %d (batches=%d, db_count=%d)",
+                                     self.total_assets_inserted, self.asset_batch_counter, db_count)
                     except Exception:
-                        logging.info("  [progress] assets inserted so far: %d (batches=%d)", total_inserted, batch_counter)
+                        logging.info("  [progress] assets inserted so far: %d (batches=%d)",
+                                     self.total_assets_inserted, self.asset_batch_counter)
                 docs_batch.clear()
             if kopp_batch:
                 kopp_collection.import_bulk(kopp_batch, overwrite=False, on_duplicate="update")
@@ -683,9 +686,9 @@ class InitialFillStep:
 
         try:
             db_count = list(db.aql.execute("RETURN LENGTH(FOR a IN assets RETURN 1)"))[0]
-            logging.info("Insert complete. Total assets in DB: %d (this run inserted: %d)", db_count, total_inserted)
+            logging.info("Insert complete. Total assets in DB: %d (cumulative inserted: %d)", db_count, self.total_assets_inserted)
         except Exception:
-            logging.info("Insert complete. Total inserted this run: %d", total_inserted)
+            logging.info("Insert complete. Total cumulative inserted: %d", self.total_assets_inserted)
 
     def _enrich_geometry(self, obj: Dict[str, Any]) -> None:
         """If a WKT geometry is present, add `wkt` and a GeoJSON `geometry` field."""
