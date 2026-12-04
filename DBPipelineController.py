@@ -251,7 +251,7 @@ class DBPipelineController:
                 return
 
             except Exception as e:
-                delay = retry_base_delay * (2 ** (attempt - 1))
+                delay = retry_base_delay
                 logging.error(f"Daily sync attempt {attempt} failed: {e}", exc_info=True)
                 if attempt < max_retries:
                     logging.info(f"Retrying in {delay:.1f} seconds...")
