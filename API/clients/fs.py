@@ -4,6 +4,7 @@ from tqdm import tqdm
 
 from API.auth.enums import AuthType, Environment
 from API.auth.factory import RequesterFactory
+from API.constants.http import HTTP_OK
 
 
 class FSClient:
@@ -30,13 +31,13 @@ class FSClient:
 
     def download_layer(self, layer: str, file_path: Path) -> None:
         response = self.requester.get(url=f"{layer}/query?fmt=json&projection=properties", stream=True)
-        if response.status_code != 200:
+        if response.status_code != HTTP_OK:
             raise ProcessLookupError(response.content.decode("utf-8"))
 
         total_size = 0
         chunk_size = 1024 * 1024
 
-        with open(file_path, "wb") as f, tqdm(unit_scale=True, unit="B", desc=file_path.name) as pbar:
+        with file_path.open("wb") as f, tqdm(unit_scale=True, unit="B", desc=file_path.name) as pbar:
             for chunk in response.iter_content(chunk_size=chunk_size):
                 if chunk:
                     f.write(chunk)
@@ -45,7 +46,7 @@ class FSClient:
 
     def download_layer_to_records(self, layer: str, chunk_size: int = 1024 * 256):
         response = self.requester.get(url=f"{layer}/query?fmt=json&projection=properties", stream=True)
-        if response.status_code != 200:
+        if response.status_code != HTTP_OK:
             raise ProcessLookupError(response.content.decode("utf-8"))
 
         chunk_rest = ""

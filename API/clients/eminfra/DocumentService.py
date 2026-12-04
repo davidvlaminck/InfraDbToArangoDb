@@ -3,6 +3,7 @@ import logging
 from pathlib import Path
 from collections.abc import Generator
 from API.clients.eminfra.EMInfraDomain import AssetDocumentDTO, AssetDTO, DocumentCategorieEnum, DocumentDTO
+from API.constants.http import HTTP_ACCEPTED
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ class DocumentService:
         )[1]
         file = self.requester.get(doc_download_link)
 
-        with open(f"{directory}/{file_name}", "wb") as f:
+        with (directory / file_name).open("wb") as f:
             logger.info("Writing file %s to temp location: %s.", file_name, directory)
             f.write(file.content)
             return directory / file_name
@@ -57,7 +58,7 @@ class DocumentService:
         :rtype: DocumentDTO
         """
         url = "dms/api/documenten"
-        with open(file_path, "rb") as f:
+        with file_path.open("rb") as f:
             files = [("file", (file_path.name, f))]
             response = self.requester.post(url, files=files)
 
@@ -174,6 +175,6 @@ class DocumentService:
         url = f"core/api/assets/{asset_uuid}/documenten/ops/delete"
         data = {"name": "delete", "description": None, "async": False, "uuids": [f"{document.uuid}"]}
         response = self.requester.put(url, json=data)
-        if response.status_code != 202:
+        if response.status_code != HTTP_ACCEPTED:
             raise ValueError(response.status_code, response.text)
         return response

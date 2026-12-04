@@ -15,6 +15,7 @@ from requests import Response
 
 from API.auth.abstract_requester import AbstractRequester
 from API.auth.settings import find_settings_file, resolve_settings_path
+from API.constants.http import HTTP_OK
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ class JWTRequester(AbstractRequester):
             "jti": "".join(choice(string.ascii_lowercase) for _ in range(20)),
         }
 
-        with open(self.private_key_path) as private_key:
+        with self.private_key_path.open() as private_key:
             private_key_json = json.load(private_key)
             key = jwt_algo.RSAAlgorithm.from_jwk(json.dumps(private_key_json))
             token = encode(payload=payload, key=key, algorithm="RS256")
@@ -128,7 +129,7 @@ class JWTRequester(AbstractRequester):
         response = requests.post(url, data=request_body, headers=headers)
 
         # Check for HTTP codes other than 200
-        if response.status_code != 200:
+        if response.status_code != HTTP_OK:
             logger.error(
                 "Status:", response.status_code, "Headers:", response.headers, "Error Response:", response.content
             )

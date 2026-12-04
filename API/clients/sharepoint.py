@@ -20,8 +20,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import msal
 import requests
+from requests.exceptions import RequestException
 
-from API.auth.settings_loader import load_settings
+from API.auth.settings import load_settings
+from API.constants.http import (
+    HTTP_OK,
+    HTTP_CREATED,
+    HTTP_NO_CONTENT,
+    HTTP_REQUEST_TIMEOUT,
+    HTTP_TOO_MANY_REQUESTS,
+    HTTP_SERVER_ERROR_MIN,
+    HTTP_SERVER_ERROR_MAX,
+)
+from API.constants.ascii import ASCII_CONTROL_MAX, ASCII_DEL
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +74,14 @@ MSG_LOCAL_FOLDER_NOT_FOUND = "Local folder not found: %s"
 MSG_NO_VALID_TOKEN = "Geen geldige token beschikbaar. Eerst inloggen met first_login()."
 
 
+@dataclass
+class SharepointCredentials:
+    client_id: str | None = None
+    tenant_id: str | None = None
+    site_url: str | None = None
+    client_secret: str | None = None
+
+
 class SharepointClient:
     """
     Client for interacting with Microsoft SharePoint via the Graph API.
@@ -86,18 +105,16 @@ class SharepointClient:
         site_url: str | None,
         client_secret: str | None,
     ) -> tuple[str | None, str | None, str | None, str | None]:
-        if all([client_id, tenant_id, site_url]) and client_secret is not None:
+        # If all required values provided, no need for settings file
+        if all(v is not None for v in (client_id, tenant_id, site_url)) and client_secret is not None:
             return client_id, tenant_id, site_url, client_secret
-        try:
-            from API.auth.settings import load_settings
 
-            settings = load_settings("settings_sharepoint.json")
-            client_id = client_id or settings.get("client_id")
-            tenant_id = tenant_id or settings.get("tenant_id")
-            site_url = site_url or settings.get("site_url")
-            client_secret = client_secret or settings.get("secret") or settings.get("client_secret")
-        except Exception:
-            pass
+        settings = load_settings("settings_sharepoint.json")
+        client_id = client_id or settings.get("client_id")
+        tenant_id = tenant_id or settings.get("tenant_id")
+        site_url = site_url or settings.get("site_url")
+        client_secret = client_secret or settings.get("secret") or settings.get("client_secret")
+
         return client_id, tenant_id, site_url, client_secret
 
     def _init_msal_app(self, client_id: str, authority: str, client_secret: str | None, use_client_credentials: bool):
@@ -125,10 +142,7 @@ class SharepointClient:
 
     def __init__(
         self,
-        client_id: str | None = None,
-        tenant_id: str | None = None,
-        site_url: str | None = None,
-        client_secret: str | None = None,
+        credentials: SharepointCredentials | None = None,
         scopes: list | None = None,
         token_file: Path | None = None,
         use_client_credentials: bool = True,
@@ -139,8 +153,15 @@ class SharepointClient:
         """
         Initialize the SharePoint client.
         """
+        if credentials is None:
+            credentials = SharepointCredentials(
+                client_id=kwargs.pop("client_id", None),
+                tenant_id=kwargs.pop("tenant_id", None),
+                site_url=kwargs.pop("site_url", None),
+                client_secret=kwargs.pop("client_secret", None),
+            )
         client_id, tenant_id, site_url, client_secret = self._load_settings_fallback(
-            client_id, tenant_id, site_url, client_secret
+            credentials.client_id, credentials.tenant_id, credentials.site_url, credentials.client_secret
         )
 
         if not site_url:
@@ -216,7 +237,7 @@ class SharepointClient:
         colon_format = site_path.replace("/sites/", ":/sites/")
         url = f"https://graph.microsoft.com/v1.0/sites/{colon_format}"
         resp = self._session.get(url, headers=headers)
-        if resp.status_code != 200:
+        if resp.status_code != HTTP_OK:
             raise RuntimeError(MSG_SITE_FOUT % (resp.status_code, resp.text))
         return resp.json()["id"]
 
@@ -227,7 +248,7 @@ class SharepointClient:
         url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drives"
         resp = self._session.get(url, headers=headers)
 
-        if resp.status_code == 200:
+        if resp.status_code == HTTP_OK:
             items = resp.json().get("value", [])
             for item in items:
                 pass
@@ -257,7 +278,7 @@ class SharepointClient:
             headers = self._get_headers()
             url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drives"
             resp = self._session.get(url, headers=headers)
-            if resp.status_code == 200:
+            if resp.status_code == HTTP_OK:
                 libraries = resp.json().get("value", [])
                 for library in libraries:
                     library_name = library.get("name", "(default)")
@@ -283,7 +304,7 @@ class SharepointClient:
         url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drives"
         resp = self._session.get(url, headers=headers)
 
-        if resp.status_code == 200:
+        if resp.status_code == HTTP_OK:
             items = resp.json().get("value", [])
             for item in items:
                 if item.get("name") == library_name:
@@ -319,9 +340,9 @@ class SharepointClient:
             url = f"https://graph.microsoft.com/v1.0/drives/{document_library_id}/root/children"
         else:
             url = f"https://graph.microsoft.com/v1.0/drives/{document_library_id}/items/{parent_id}/children"
-
         resp = self._session.get(url, headers=headers)
-        if resp.status_code == 200:
+
+        if resp.status_code == HTTP_OK:
             items = resp.json().get("value", [])
             for item in items:
                 if item.get("name") == folder_name and "folder" in item:
@@ -339,7 +360,7 @@ class SharepointClient:
             "@microsoft.graph.conflictBehavior": "rename",
         }
         resp = self._session.post(create_url, headers=headers, json=create_payload)
-        if resp.status_code in {200, 201}:
+        if resp.status_code in {HTTP_OK, HTTP_CREATED}:
             return resp.json()
         else:
             raise RuntimeError(MSG_CREATE_FOLDER_FAILED % (folder_name, resp.status_code, resp.text))
@@ -381,7 +402,7 @@ class SharepointClient:
         headers = self._get_headers()
         url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/drive"
         resp = self._session.get(url, headers=headers)
-        if resp.status_code == 200:
+        if resp.status_code == HTTP_OK:
             return resp.json()["id"]
         raise RuntimeError(MSG_DEFAULT_LIB_FAILED % (resp.status_code, resp.text))
 
@@ -421,7 +442,7 @@ class SharepointClient:
         while url:
             resp = self._session.get(url, headers=headers, params=params)
             params = None  # Only use $top on first request; subsequent pages use @odata.nextLink
-            if resp.status_code != 200:
+            if resp.status_code != HTTP_OK:
                 raise RuntimeError(MSG_LIST_CHILDREN_FAILED % (resp.status_code, resp.text))
 
             data = resp.json()
@@ -478,7 +499,7 @@ class SharepointClient:
             return False
         if "/" in name or "\\" in name:
             return False
-        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        if any(ord(c) < ASCII_CONTROL_MAX or ord(c) == ASCII_DEL for c in name):
             return False
         return True
 
@@ -497,12 +518,12 @@ class SharepointClient:
     def _is_http_retryable(self, resp) -> bool:
         try:
             status = resp.status_code
-            if status in {408, 429} or 500 <= status < 600:
+            if status in {HTTP_REQUEST_TIMEOUT, HTTP_TOO_MANY_REQUESTS} or HTTP_SERVER_ERROR_MIN <= status < HTTP_SERVER_ERROR_MAX:
                 return True
             text = resp.text.lower()
             if any(kw in text for kw in ("rate limit", "quota", "throttle", "too many requests")):
                 return True
-        except Exception:
+        except (AttributeError, UnicodeDecodeError):
             pass
         return False
 
@@ -542,10 +563,10 @@ class SharepointClient:
         for attempt in range(max_retries + 1):
             try:
                 return func(*args, **kwargs)
-            except Exception as exc:
+            except (RequestException, OSError) as exc:
                 if attempt == max_retries or not self._is_retryable_library_error(exc):
                     raise
-                delay = min(base_delay * (2**attempt) + random.uniform(0, 1), max_delay)
+                delay = min(base_delay, max_delay)
                 logger.warning(
                     "Retryable error (attempt %s/%s): %s. Waiting %.1fs...",
                     attempt + 1,
@@ -606,11 +627,11 @@ class SharepointClient:
 
         def _do_download():
             resp = self._session.get(url, headers=headers, stream=True)
-            if resp.status_code != 200:
+            if resp.status_code != HTTP_OK:
                 raise RuntimeError(MSG_DOWNLOAD_FAILED % (item_id, resp.status_code, resp.text))
             local_path.parent.mkdir(parents=True, exist_ok=True)
             bytes_written = 0
-            with open(local_path, "wb") as f:
+            with local_path.open("wb") as f:
                 for chunk in resp.iter_content(chunk_size=chunk_size):
                     if chunk:
                         f.write(chunk)
@@ -693,7 +714,7 @@ class SharepointClient:
                     local_path = futures[future]
                     try:
                         future.result()
-                    except Exception as exc:
+                    except (RequestException, OSError) as exc:
                         logger.error("Failed to download %s: %s", local_path, exc)
                         raise
             elapsed = time.time() - start_time
@@ -738,11 +759,11 @@ class SharepointClient:
             # Download the tree
             apply_root_filter = bool(remote_folder_path and remote_folder_path.strip("/"))
             self._download_tree(parent_id, local_path, document_library_id, apply_root_filter=apply_root_filter)
-
-            return True
-        except Exception as exc:
+        except (RequestException, OSError) as exc:
             logger.error("sync_library_to_local failed: %s", exc)
             return False
+        else:
+            return True
 
     # ---------- Deletion ----------
 
@@ -763,7 +784,7 @@ class SharepointClient:
         def _do_delete():
             # First get the item to check if it's a folder
             resp = self._session.get(url, headers=headers)
-            if resp.status_code != 200:
+            if resp.status_code != HTTP_OK:
                 raise RuntimeError(MSG_GET_ITEM_FAILED % (item_id, resp.status_code, resp.text))
             item = resp.json()
 
@@ -771,13 +792,13 @@ class SharepointClient:
             if "folder" in item:
                 children_url = f"{url}/children"
                 children_resp = self._session.get(children_url, headers=headers)
-                if children_resp.status_code == 200:
+                if children_resp.status_code == HTTP_OK:
                     for child in children_resp.json().get("value", []):
                         self._delete_library_item_recursive(child["id"], document_library_id)
 
             # Delete the item itself
             del_resp = self._session.delete(url, headers=headers)
-            if del_resp.status_code not in {200, 204}:
+            if del_resp.status_code not in {HTTP_OK, HTTP_NO_CONTENT}:
                 raise RuntimeError(MSG_DELETE_ITEM_FAILED % (item_id, del_resp.status_code, del_resp.text))
 
         self._retry_on_library_error(_do_delete)
@@ -842,7 +863,7 @@ class SharepointClient:
         headers["Content-Type"] = "application/octet-stream"
 
         def _do_upload():
-            with open(local_path, "rb") as f:
+            with local_path.open("rb") as f:
                 if (
                     method == "PUT"
                     and "items/" in upload_url
@@ -855,7 +876,7 @@ class SharepointClient:
                     # Creating new file using :/path:/content
                     resp = self._session.put(upload_url, headers=headers, data=f)
 
-            if resp.status_code not in {200, 201}:
+            if resp.status_code not in {HTTP_OK, HTTP_CREATED}:
                 raise RuntimeError(MSG_UPLOAD_FAILED % (filename, resp.status_code, resp.text))
             return resp.json()
 
@@ -898,14 +919,15 @@ class SharepointClient:
         remote_item = remote_items.get(name)
         try:
             self._upload_or_update_file(local_file, parent_id, document_library_id)
+        except (RequestException, OSError) as exc:
+            logger.error("Failed to upload %s: %s", name, exc)
+            raise
+        else:
             if remote_item and "file" in remote_item:
                 logger.info("Updated: %s", name)
                 return 0, 1
             logger.info("Uploaded: %s", name)
             return 1, 0
-        except Exception as exc:
-            logger.error("Failed to upload %s: %s", name, exc)
-            raise
 
     def _delete_remote_only_items(
         self,
@@ -921,7 +943,7 @@ class SharepointClient:
             try:
                 logger.info("Deleting remote-only item: %s", name)
                 self._delete_library_item_recursive(remote_item["id"], document_library_id)
-            except Exception as exc:
+            except (RequestException, OSError) as exc:
                 errors += 1
                 logger.error("Failed to delete remote item %s: %s", name, exc)
         return errors
@@ -969,7 +991,7 @@ class SharepointClient:
                     u, up = self._sync_local_file_to_remote(local_item, parent_id, remote_items, document_library_id)
                     uploaded += u
                     updated += up
-                except Exception:
+                except (RequestException, OSError):
                     errors += 1
 
         errors += self._delete_remote_only_items(remote_items, local_names, document_library_id)
@@ -1007,12 +1029,12 @@ class SharepointClient:
 
             # Sync
             uploaded, updated, errors = self._sync_local_dir_to_library(local_path, parent_id, document_library_id)
-
-            logger.info("sync_local_to_library summary: uploaded=%s, updated=%s, errors=%s", uploaded, updated, errors)
-            return errors == 0
-        except Exception as exc:
+        except (RequestException, OSError) as exc:
             logger.error("sync_local_to_library failed: %s", exc)
             return False
+        else:
+            logger.info("sync_local_to_library summary: uploaded=%s, updated=%s, errors=%s", uploaded, updated, errors)
+            return errors == 0
 
     def upload_folder_to_library(
         self,
@@ -1055,15 +1077,15 @@ class SharepointClient:
                     self._upload_or_update_file(local_file, "root", document_library_id)
                     uploaded += 1
                     logger.info("Uploaded: %s", local_file.name)
-                except Exception as exc:
+                except (RequestException, OSError) as exc:
                     errors += 1
                     logger.error("Failed to upload %s: %s", local_file.name, exc)
-
-            logger.info("upload_folder_to_library summary: uploaded=%s, errors=%s", uploaded, errors)
-            return errors == 0
-        except Exception as exc:
+        except (RequestException, OSError) as exc:
             logger.error("upload_folder_to_library failed: %s", exc)
             return False
+        else:
+            logger.info("upload_folder_to_library summary: uploaded=%s, errors=%s", uploaded, errors)
+            return errors == 0
 
     # ---------- Local Mirror Validation ----------
 
@@ -1097,7 +1119,7 @@ class SharepointClient:
                         bucket_end = bucket_start + 99
                         bucket_name = f"{bucket_start:04d}-{bucket_end:04d}"
                         expected.add(bucket_name)
-                    except ValueError, IndexError:
+                    except (ValueError, IndexError):
                         pass
 
         return expected
@@ -1184,7 +1206,7 @@ class SharepointClient:
         log_file = logs_dir / f"run_{today}.log"
 
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_file, "a", encoding="utf-8") as f:
+        with log_file.open("a", encoding="utf-8") as f:
             f.write(f"{timestamp} - {status}\n")
 
     def prune_daily_run_logs(
@@ -1214,7 +1236,7 @@ class SharepointClient:
             try:
                 old_log.unlink()
                 logger.info("Pruned old run log: %s", old_log.name)
-            except Exception as exc:
+            except (RequestException, OSError) as exc:
                 logger.warning("Failed to prune %s: %s", old_log.name, exc)
 
     # ---------- Token persistence ----------
@@ -1520,8 +1542,8 @@ class DailyLibrarySyncGate:
                         return True
                     if row and row["status"] == "failed":
                         return False
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("DB poll error (download): %s", exc)
             time.sleep(poll_interval)
         return False
 
@@ -1549,8 +1571,8 @@ class DailyLibrarySyncGate:
                         return True
                     if row and row["status"] == "failed":
                         return False
-            except Exception:
-                pass
+            except sqlite3.Error as exc:
+                logger.debug("DB poll error (upload): %s", exc)
             time.sleep(poll_interval)
         return False
 
@@ -1597,11 +1619,12 @@ def upload_after_run(
     try:
         success = client.sync_local_to_library(local_folder, remote_folder_path, document_library_id)
         set_phase("sharepoint_upload", "completed" if success else "failed")
-        return success
-    except Exception as exc:
+    except (RequestException, OSError) as exc:
         logger.error("upload_after_run failed: %s", exc)
         set_phase("sharepoint_upload", "failed")
         return False
+    else:
+        return success
 
 
 # ---------- CLI Interface ----------
@@ -1694,7 +1717,7 @@ def _main():
     client = _create_client_for_args(args)
     try:
         return _run_command(client, args)
-    except Exception:
+    except (RequestException, OSError):
         return 1
 
 
@@ -1719,8 +1742,8 @@ if __name__ == "__main__":
 
     try:
         token = client.get_access_token()
-    except Exception as e:
-        pass
+    except (RequestException, OSError) as e:  # demo code - token optional, log and continue
+        logger.debug("Demo token acquisition failed: %s", e)
 
     client.list_document_libraries()
 
