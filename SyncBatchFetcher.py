@@ -102,8 +102,6 @@ class SyncBatchFetcher:
                         order_by_direction='ASC',
                     )
                 )
-            fetched = len(items) if items else 0
-            logging.info(f"    Fetched {fetched}/{len(uuids)} {resource} objects from source")
 
             # Determine which UUIDs were found in the response
             found_uuids: set[str] = set()
