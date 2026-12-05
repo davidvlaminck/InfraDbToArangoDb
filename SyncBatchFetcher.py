@@ -134,8 +134,8 @@ class SyncBatchFetcher:
         transformed = [self._to_arango_doc(resource, doc) for doc in docs]
         transformed = [d for d in transformed if d is not None]
         if transformed:
-            logging.info(f"    Upserting {len(transformed)} {resource} documents into ArangoDB (overwrite=True)")
-            collection.import_bulk(transformed, overwrite=True)
+            logging.info(f"    Upserting {len(transformed)} {resource} documents into ArangoDB")
+            collection.import_bulk(transformed, overwrite=False, on_duplicate='update')
 
     @staticmethod
     def _normalize_keys(obj: dict) -> dict:

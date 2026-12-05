@@ -82,12 +82,24 @@ class DBPipelineController:
         # Merge with defaults
         return {**defaults, **sync_config}
 
+    def _log_collection_counts(self, db):
+        """Log current document counts for key collections."""
+        counts = {}
+        for col in ("assets", "assetrelaties", "betrokkenerelaties", "agents"):
+            try:
+                counts[col] = list(db.aql.execute(f"RETURN LENGTH(FOR d IN {col} RETURN 1)"))[0]
+            except Exception as e:
+                counts[col] = f"error: {e}"
+        logging.info("  [collection counts] %s", counts)
+
     def run(self):
         db = self.factory.create_connection()
         while True:
             try:
                 current_step = get_db_step(db)
                 logging.info(f"Current DB step: {current_step}")
+                if current_step not in (None, DBStep.CREATE_DB):
+                    self._log_collection_counts(db)
                 if current_step is None or current_step == DBStep.CREATE_DB:
                     logging.info("[0] Creating the database...")
                     self._create_db()
