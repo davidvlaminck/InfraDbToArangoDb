@@ -2,7 +2,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-import datetime
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
 from utils.eminfra_client import EMInfraClient
@@ -19,6 +19,7 @@ from InitialFillStep import InitialFillStep
 from SyncBatchFetcher import SyncBatchFetcher
 from FeedEventCollector import FeedEventCollectorFactory
 from FeedproxyPagination import FeedproxyPagination
+from utils.pipeline_state import enqueue_sqlite_job
 
 
 class DBPipelineController:
@@ -137,7 +138,7 @@ class DBPipelineController:
                         params_col = db.collection('params')
                         # Use Europe/Brussels timezone for the finished timestamp (CET/CEST)
                         tz = ZoneInfo("Europe/Brussels")
-                        now_dt = datetime.datetime.now(tz)
+                        now_dt = datetime.now(tz)
 
                         # ISO format with offset
                         now = now_dt.isoformat()
@@ -310,7 +311,7 @@ class DBPipelineController:
                 'event_uuid': new_uuid,
                 'page': new_page,
                 'updated': new_updated,
-                'last_sync': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                'last_sync': datetime.now(timezone.utc).isoformat(),
             })
 
             logging.info(
@@ -331,10 +332,20 @@ class DBPipelineController:
 
     def _run_sleep(self):
         """Sleep until 03:00 the next day before next daily sync cycle."""
-        now = datetime.datetime.now()
-        target = (now + datetime.timedelta(days=1)).replace(hour=3, minute=0, second=0, microsecond=0)
+        # Send completed update before sleeping
+        enqueue_sqlite_job(
+            action="update_pipeline_state",
+            payload={
+                "phase": "arango_sync",
+                "status": "completed",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "message": "Arango sync voltooid",
+            },
+        )
+        now = datetime.now()
+        target = (now + timedelta(days=1)).replace(hour=3, minute=0, second=0, microsecond=0)
         if target <= now:
-            target = target + datetime.timedelta(days=1)
+            target = target + timedelta(days=1)
         sleep_seconds = (target - now).total_seconds()
         logging.info(f"[8] Sleeping until {target.isoformat()} ({sleep_seconds}s) before next daily sync.")
         time.sleep(sleep_seconds)

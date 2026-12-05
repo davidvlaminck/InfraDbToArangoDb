@@ -188,23 +188,8 @@ def main():
                 finally:
                     controller.close()
 
-            logging.info("First run_main_linux_arango call starting.")
             run_main_linux_arango(
                 settings_path, env, auth_type, health_db_path=health_db_path
-            )
-            logging.info(
-                "First run_main_linux_arango call finished. Waiting 10 seconds before second call."
-            )
-            timer.sleep(10)
-
-            logging.info("Second run_main_linux_arango call starting.")
-            run_main_linux_arango(
-                settings_path, env, auth_type, health_db_path=health_db_path
-            )
-            logging.info("Second run_main_linux_arango call finished.")
-
-            update_pipeline_state(
-                "arango_sync", "completed", "Arango sync voltooid", health_db_path
             )
 
         except Exception as e:
@@ -212,7 +197,7 @@ def main():
             update_pipeline_state(
                 "arango_sync", "failed", f"Fout in loop: {e}", health_db_path
             )
-        timer.sleep(SLEEP_TIME)
+            timer.sleep(SLEEP_TIME)
 
 
 if __name__ == "__main__":
