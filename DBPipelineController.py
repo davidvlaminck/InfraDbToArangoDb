@@ -330,11 +330,13 @@ class DBPipelineController:
             start_page = batch.next_page
 
     def _run_sleep(self):
-        """Sleep before next daily sync cycle."""
-        sync_settings = self.get_sync_settings()
-        interval_hours = sync_settings.get("interval_hours", 24)
-        sleep_seconds = interval_hours * 3600
-        logging.info(f"[8] Sleeping {interval_hours}h ({sleep_seconds}s) before next daily sync.")
+        """Sleep until 03:00 the next day before next daily sync cycle."""
+        now = datetime.datetime.now()
+        target = (now + datetime.timedelta(days=1)).replace(hour=3, minute=0, second=0, microsecond=0)
+        if target <= now:
+            target = target + datetime.timedelta(days=1)
+        sleep_seconds = (target - now).total_seconds()
+        logging.info(f"[8] Sleeping until {target.isoformat()} ({sleep_seconds}s) before next daily sync.")
         time.sleep(sleep_seconds)
         set_db_step(self.pipeline_connection, step=DBStep.DAILY_SYNC)
 
