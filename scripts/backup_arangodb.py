@@ -20,18 +20,23 @@ timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 output_dir = backup_root / f"{database}_{timestamp}"
 output_dir.mkdir(parents=True, exist_ok=True)
 
-import tempfile
-cfg = tempfile.NamedTemporaryFile(mode="w", suffix=".conf", delete=False)
-cfg.close()
-
-subprocess.run([
+result = subprocess.run([
     "arangodump",
-    "--configuration", cfg.name,
     "--server.endpoint", host,
     "--server.username", user,
     "--server.password", password,
     "--server.database", database,
     "--output-directory", str(output_dir),
-], check=True)
+], capture_output=True, text=True, check=True)
 
-print(f"Backup complete: {output_dir}")
+if result.stdout:
+    print(result.stdout, end="")
+if result.stderr:
+    print(result.stderr, end="")
+
+files = list(output_dir.rglob("*"))
+if not files:
+    output_dir.rmdir()
+    raise RuntimeError(f"arangodump completed but produced no files in {output_dir}")
+
+print(f"Backup complete: {output_dir} ({len(files)} files)")

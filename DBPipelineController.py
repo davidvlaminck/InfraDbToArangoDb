@@ -354,7 +354,30 @@ class DBPipelineController:
     def _run_backup(self):
         import subprocess, sys
         script = Path(__file__).parent / "scripts" / "backup_arangodb.py"
-        subprocess.run([sys.executable, str(script)], check=True)
+        sync_settings = self.get_sync_settings()
+        max_retries = sync_settings.get("max_retries", 10)
+        retry_base_delay = sync_settings.get("retry_base_delay_seconds", 30.0)
+
+        last_error = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                subprocess.run([sys.executable, str(script)], check=True)
+                logging.info(f"[8] Backup completed successfully on attempt {attempt}.")
+                set_db_step(self.pipeline_connection, step=DBStep.SLEEP)
+                return
+            except subprocess.CalledProcessError as e:
+                last_error = e
+                logging.warning(
+                    f"[8] Backup attempt {attempt}/{max_retries} failed: {e}"
+                )
+                if attempt < max_retries:
+                    delay = retry_base_delay * attempt
+                    logging.info(f"[8] Retrying backup in {delay}s...")
+                    time.sleep(delay)
+
+        logging.error(
+            f"[8] Backup failed after {max_retries} attempts. Continuing to next step. Last error: {last_error}"
+        )
         set_db_step(self.pipeline_connection, step=DBStep.SLEEP)
 
     def _add_additional_content(self, db):
