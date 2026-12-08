@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -18,6 +19,17 @@ backup_root = repo_root / "backups"
 import datetime
 timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 output_dir = backup_root / f"{database}_{timestamp}"
+
+# keep only the most recent backup folder, delete the rest
+if backup_root.exists():
+    folders = sorted(
+        [p for p in backup_root.iterdir() if p.is_dir()],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in folders[1:]:
+        shutil.rmtree(old)
+
 output_dir.mkdir(parents=True, exist_ok=True)
 
 result = subprocess.run([
