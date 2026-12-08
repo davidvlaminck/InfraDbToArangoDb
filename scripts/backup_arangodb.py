@@ -34,6 +34,7 @@ output_dir.mkdir(parents=True, exist_ok=True)
 
 result = subprocess.run([
     "arangodump",
+    "--configuration", "none",
     "--server.endpoint", host,
     "--server.username", user,
     "--server.password", password,
