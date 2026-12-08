@@ -1,9 +1,8 @@
 from collections.abc import Generator
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from API.clients.eminfra.EMInfraDomain import (
     EventType,
-    IdentiteitKenmerk,
     EventContext,
     Event,
     QueryDTO,
@@ -15,7 +14,7 @@ from API.clients.eminfra.EMInfraDomain import (
     LogicalOpEnum,
 )
 from API.clients.eminfra.date_helpers import format_datetime
-from API.clients.eminfra.quero_dto_helpers import EventSearchCriteria
+from API.clients.eminfra.query_dto_helpers import EventSearchCriteria
 
 
 MSG_EVENT_ONE_PARAM_REQUIRED = "At least one parameter must be provided."
@@ -66,35 +65,34 @@ class EventService:
 
     def _build_event_search_expressions(
         self,
-        asset_uuid: str | None,
-        created_after: datetime | None,
-        created_before: datetime | None,
-        created_by: IdentiteitKenmerk | None,
-        event_type: EventType | None,
-        event_context: EventContext | None,
+        criteria: EventSearchCriteria,
     ) -> list[ExpressionDTO]:
         expressions: list[ExpressionDTO] = []
 
-        if asset_uuid:
+        if criteria.asset_uuid:
             expressions.append(
                 ExpressionDTO(
-                    terms=[TermDTO(property="objectId", operator=OperatorEnum.EQ, value=f"{asset_uuid}")],
+                    terms=[TermDTO(property="objectId", operator=OperatorEnum.EQ, value=f"{criteria.asset_uuid}")],
                     logicalOp=LogicalOpEnum.AND,
                 )
             )
 
-        if created_after:
+        if criteria.created_after:
             expressions.append(
                 ExpressionDTO(
                     terms=[
-                        TermDTO(property="createdOn", operator=OperatorEnum.GTE, value=format_datetime(created_after))
+                        TermDTO(
+                            property="createdOn",
+                            operator=OperatorEnum.GTE,
+                            value=format_datetime(criteria.created_after),
+                        )
                     ],
                     logicalOp=LogicalOpEnum.AND,
                 )
             )
 
-        if created_before:
-            created_before_copy = created_before + timedelta(days=1)
+        if criteria.created_before:
+            created_before_copy = criteria.created_before + timedelta(days=1)
             expressions.append(
                 ExpressionDTO(
                     terms=[
@@ -106,26 +104,26 @@ class EventService:
                 )
             )
 
-        if created_by:
+        if criteria.created_by:
             expressions.append(
                 ExpressionDTO(
-                    terms=[TermDTO(property="createdBy", operator=OperatorEnum.EQ, value=created_by.uuid)],
+                    terms=[TermDTO(property="createdBy", operator=OperatorEnum.EQ, value=criteria.created_by.uuid)],
                     logicalOp=LogicalOpEnum.AND,
                 )
             )
 
-        if event_type:
+        if criteria.event_type:
             expressions.append(
                 ExpressionDTO(
-                    terms=[TermDTO(property="type", operator=OperatorEnum.EQ, value=event_type.name)],
+                    terms=[TermDTO(property="eventType", operator=OperatorEnum.EQ, value=str(criteria.event_type))],
                     logicalOp=LogicalOpEnum.AND,
                 )
             )
 
-        if event_context:
+        if criteria.event_context:
             expressions.append(
                 ExpressionDTO(
-                    terms=[TermDTO(property="contextId", operator=OperatorEnum.EQ, value=event_context.uuid)],
+                    terms=[TermDTO(property="contextId", operator=OperatorEnum.EQ, value=criteria.event_context.uuid)],
                     logicalOp=LogicalOpEnum.AND,
                 )
             )
@@ -160,17 +158,12 @@ class EventService:
             size=100, from_=0, pagingMode=PagingModeEnum.OFFSET, selection=SelectionDTO(expressions=[])
         )
 
-        expressions = self._build_event_search_expressions(
-            criteria.asset_uuid,
-            criteria.created_after,
-            criteria.created_before,
-            criteria.created_by,
-            criteria.event_type,
-            criteria.event_context,
-        )
-        query_dto.selection.expressions = expressions
-        if query_dto.selection.expressions:
-            query_dto.selection.expressions[0].logicalOp = None
+        expressions = self._build_event_search_expressions(criteria)
+        query_dto.selection = SelectionDTO(expressions=expressions)
+        if isinstance(query_dto.selection, SelectionDTO) and query_dto.selection.expressions:
+            first = query_dto.selection.expressions[0]
+            if isinstance(first, ExpressionDTO):
+                first.logicalOp = None
 
         url = "core/api/events/search"
         while True:

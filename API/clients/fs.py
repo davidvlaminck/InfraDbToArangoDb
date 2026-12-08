@@ -1,4 +1,6 @@
 from pathlib import Path
+from collections.abc import Generator
+from typing import Any
 
 from tqdm import tqdm
 
@@ -10,8 +12,8 @@ from API.constants.http import HTTP_OK
 class FSClient:
     def __init__(
         self,
-        auth_type: AuthType = None,
-        env: Environment = None,
+        auth_type: AuthType | None = None,
+        env: Environment | None = None,
         settings_path: Path | None = None,
         cookie: str | None = None,
         authenticator=None,
@@ -60,7 +62,7 @@ class FSClient:
                     chunk_rest = yield from self._process_chunk(chunk_rest, pbar)
 
     @classmethod
-    def _process_chunk(cls, chunk_rest, pbar) -> str:
+    def _process_chunk(cls, chunk_rest, pbar) -> Generator[str, None, Any]:
         chunks = chunk_rest.split("\n")
         chunk_rest = chunks.pop(-1)
         pbar.update(len(chunks))
