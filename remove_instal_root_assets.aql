@@ -1,4 +1,4 @@
 FOR a IN assets
-    FILTER a["@type"] == "https://lgc.data.wegenenverkeer.be/ns/installatie#Instal"
+    FILTER a["@type"] == "https://lgc.data.wegenenverkeer.be/ns/implementatieelement#RootElement"
     REMOVE a IN assets
     OPTIONS { ignoreErrors: true }

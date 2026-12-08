@@ -1,5 +1,6 @@
 import logging
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -20,6 +21,13 @@ from SyncBatchFetcher import SyncBatchFetcher
 from FeedEventCollector import FeedEventCollectorFactory
 from FeedproxyPagination import FeedproxyPagination
 from utils.pipeline_state import enqueue_sqlite_job
+
+
+# Stable namespace so instal root keys are deterministic UUID v5 (36-char GUIDs),
+# matching the GUID keys used by all other assets. UUID v5 keeps the keys stable
+# across daily re-runs, keeping the UPSERT idempotent, and produces a proper GUID
+# suitable for a typed GUID key field (e.g. PostGIS).
+INSTAL_ROOT_NAMESPACE = uuid.UUID("c4a7f1e2-8b9d-4f3a-9c2d-6e1b5a7f3d9c")
 
 
 class DBPipelineController:
@@ -385,7 +393,13 @@ class DBPipelineController:
         self._update_instal_root_technieken(db)
 
     def _create_instal_root_assets(self, db):
-        """Create root installation assets for each unique root name in naampad_parts."""
+        """Create root installation assets for each unique root name in naampad_parts.
+
+        Root keys are deterministic UUID v5 (36-char GUID) derived from the root name,
+        matching the GUID keys used by all other assets. UUID v5 keeps the keys stable
+        across daily re-runs so the UPSERT stays idempotent, and produces a proper GUID
+        suitable for a typed GUID key field (e.g. PostGIS).
+        """
         aql_path = Path(__file__).parent / "create_instal_root_assets.aql"
         if not aql_path.exists():
             logging.error(f"AQL file not found: {aql_path}")
@@ -394,8 +408,25 @@ class DBPipelineController:
         with open(aql_path, 'r') as f:
             aql = f.read()
 
+        # Unique root names from the asset tree.
+        cursor = db.aql.execute(
+            """
+            RETURN UNIQUE(
+                FOR a IN assets
+                    FILTER HAS(a, "naampad_parts") AND LENGTH(a.naampad_parts) > 0
+                    RETURN a.naampad_parts[0]
+            )
+            """
+        )
+        root_names = next(iter(cursor), [])
+
+        roots = [
+            {"key": str(uuid.uuid5(INSTAL_ROOT_NAMESPACE, name)), "name": name}
+            for name in root_names
+        ]
+
         try:
-            result = list(db.aql.execute(aql))
+            result = list(db.aql.execute(aql, bind_vars={"roots": roots}))
             count = result[0] if result else 0
             logging.info(f"✅ Created/updated {count} root installation assets (Instal)")
         except Exception as e:

@@ -1,10 +1,4 @@
-LET rootNames = (
-    FOR a IN assets
-        FILTER HAS(a, "naampad_parts") AND LENGTH(a.naampad_parts) > 0
-        RETURN a.naampad_parts[0]
-)
-
-LET uniqueRootNames = UNIQUE(rootNames)
+LET roots = @roots
 
 LET activeParents = (
     FOR a IN assets
@@ -15,19 +9,18 @@ LET activeParents = (
 
 LET rootsWithActiveChild = UNIQUE(activeParents)
 
-FOR rootName IN uniqueRootNames
-    LET assetKey = CONCAT("instal_", SUBSTITUTE(rootName, "/", "_"))
-    LET isActief = rootName IN rootsWithActiveChild
-    UPSERT { _key: assetKey }
+FOR r IN roots
+    LET isActief = r.name IN rootsWithActiveChild
+    UPSERT { _key: r.key }
     INSERT {
-        _key: assetKey,
-        AIMObject_typeURI: "https://lgc.data.wegenenverkeer.be/ns/installatie#Instal",
-        "@type": "https://lgc.data.wegenenverkeer.be/ns/installatie#Instal",
-        NaampadObject_naampad: rootName,
-        naampad_parts: [rootName],
+        _key: r.key,
+        AIMObject_typeURI: "https://lgc.data.wegenenverkeer.be/ns/implementatieelement#RootElement",
+        "@type": "https://lgc.data.wegenenverkeer.be/ns/implementatieelement#RootElement",
+        NaampadObject_naampad: r.name,
+        naampad_parts: [r.name],
         AIMDBStatus_isActief: isActief
     }
     UPDATE { AIMDBStatus_isActief: isActief } IN assets
     OPTIONS { ignoreErrors: true }
 
-RETURN COUNT(uniqueRootNames)
+RETURN LENGTH(roots)

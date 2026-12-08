@@ -4,7 +4,7 @@
  */
 
 FOR a IN assets
-    FILTER a["@type"] == "https://lgc.data.wegenenverkeer.be/ns/installatie#Instal"
+    FILTER a["@type"] == "https://lgc.data.wegenenverkeer.be/ns/implementatieelement#RootElement"
     LET hasTechnieken = LENGTH(a.technieken) > 0
     SORT hasTechnieken DESC, a.NaampadObject_naampad
     RETURN {

@@ -6,12 +6,12 @@ The `technieken` attribute is added to root installation assets (type `Instal`) 
 ## Population Process
 
 ### Step 1: Create Root Assets
-Root assets are created via `create_instal_root_assets.aql`. Each unique root name from `assets.naampad_parts[0]` becomes an `Instal` asset with a deterministic `_key` (`instal_<rootName>` with slashes replaced by underscores).
+Root assets are created via `create_instal_root_assets.aql`. Each unique root name from `assets.naampad_parts[0]` becomes an `Instal` asset with a deterministic UUID v5 `_key` (36-char GUID), matching the GUID keys used by all other assets.
 
 ### Step 2: Update with Technieken
 The `update_instal_root_technieken.aql` query runs after root creation and performs:
 
-1. **Select all root installation assets** - Filter by `@type` = `https://lgc.data.wegenenverkeer.be/ns/installatie#Instal`
+1. **Select all root installation assets** - Filter by `@type` = `https://lgc.data.wegenenverkeer.be/ns/implementatieelement#RootElement`
 
 2. **Initialize technieken array** - Every root asset receives a `technieken` attribute set to an empty array `[]`
 
