@@ -344,14 +344,6 @@ class InitialFillStep:
                 bind_vars={"key": params_key, "start_from": cursor},
             )
 
-            # debug count
-            result = db.aql.execute(f"RETURN LENGTH({resource})")
-            try:
-                count = list(result)[0]
-                logging.debug("%sTotal records in %s collection: %d", color, resource, count)
-            except Exception:
-                logging.debug("%sUnable to fetch count for %s", color, resource)
-
             logging.info("%sInserted %d records for %s. Next cursor: %s", color, len(dicts) if dicts else 0, resource, cursor)
 
             if cursor is None:
