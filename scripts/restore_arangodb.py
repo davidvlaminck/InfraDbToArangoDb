@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,8 +11,9 @@ from arango import ArangoClient
 
 
 DATABASE_NAME = "InfraDB"
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BACKUP_DIR = Path(
-    r"B:\OneDrive\AWV\OneDrive - Vlaamse overheid - Office 365\ArangoDB"
+    os.environ.get("ARANGODB_BACKUP_DIR", REPOSITORY_ROOT / "backups")
 )
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "settings_arangodb.json"
 
