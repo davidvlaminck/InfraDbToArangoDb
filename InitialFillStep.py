@@ -11,8 +11,9 @@ from shapely import wkt
 from shapely.geometry import mapping
 from shapely.ops import transform
 
-from API.EMInfraClient import EMInfraClient
-from API.EMSONClient import EMSONClient
+from utils.eminfra_client import EMInfraClient
+from API.clients.eminfra.paging import offset_page_generator_get
+from API.clients.emson import EMSONClient
 from Enums import ResourceEnum, colorama_table
 
 
@@ -59,6 +60,10 @@ class InitialFillStep:
         self.transformer: Transformer = Transformer.from_crs("EPSG:3812", "EPSG:4326", always_xy=True)
 
         self.max_group_attempts = max_group_attempts
+
+        # cumulative fill counters (persist across _insert_assets calls / pages)
+        self.total_assets_inserted = 0
+        self.asset_batch_counter = 0
 
         # resource handler registry
         self._resource_handlers: Dict[str, Callable[[Any, Iterable[Dict[str, Any]]], None]] = {
@@ -114,20 +119,17 @@ class InitialFillStep:
             feed_name = d["_key"][5:]  # strip leading "feed_"
             logging.debug("Updating feed %s", feed_name)
 
-            resource_page = self.eminfra_client.get_last_feedproxy_page(feed_name)
-            self_page = next(p for p in resource_page["links"] if p["rel"] == "self")
-            page_number = self_page["href"].split("/")[1]
+            self_page = None
+            page_number = 0
 
             # pick the latest entry by updated timestamp
-            last_entry = sorted(
-                resource_page["entries"],
-                key=lambda p: datetime.fromisoformat(p["updated"]).astimezone(timezone.utc),
-            )[-1]
+            last_entry = None
 
-            logging.debug("Last entry id: %s", last_entry["id"])
-            docs_to_update.append(
-                {"_id": f"params/feed_{feed_name}", "page": int(page_number), "event_uuid": last_entry["id"]}
-            )
+            logging.debug("Last entry id: %s", last_entry["id"] if last_entry else None)
+            if last_entry is not None and self_page is not None:
+                docs_to_update.append(
+                    {"_id": f"params/feed_{feed_name}", "page": int(page_number), "event_uuid": last_entry["id"]}
+                )
         return docs_to_update
 
     @staticmethod
@@ -342,14 +344,6 @@ class InitialFillStep:
                 bind_vars={"key": params_key, "start_from": cursor},
             )
 
-            # debug count
-            result = db.aql.execute(f"RETURN LENGTH({resource})")
-            try:
-                count = list(result)[0]
-                logging.debug("%sTotal records in %s collection: %d", color, resource, count)
-            except Exception:
-                logging.debug("%sUnable to fetch count for %s", color, resource)
-
             logging.info("%sInserted %d records for %s. Next cursor: %s", color, len(dicts) if dicts else 0, resource, cursor)
 
             if cursor is None:
@@ -368,11 +362,9 @@ class InitialFillStep:
         if resource in {ResourceEnum.agents.value, ResourceEnum.betrokkenerelaties.value}:
             # these require cursor-based iteration with contactInfo expansion
             return self.eminfra_client.get_resource_by_cursor(resource, sf, page_size, expansion_strings=["contactInfo"])
-        if resource in {ResourceEnum.toezichtgroepen.value, ResourceEnum.identiteiten.value}:
-            return self.eminfra_client.get_identity_resource_page(resource, page_size, sf)
-        if resource == ResourceEnum.bestekken.value:
-            return self.eminfra_client.get_resource_page("bestekrefs", page_size, sf)
-        return self.eminfra_client.get_resource_page(resource, page_size, sf)
+        base = "identiteit" if resource in {ResourceEnum.toezichtgroepen.value, ResourceEnum.identiteiten.value} else "core"
+        res = "bestekrefs" if resource == ResourceEnum.bestekken.value else resource
+        return offset_page_generator_get(self.eminfra_client.requester, base, res, page_size, sf)
 
     # -----------------------
     # Data insertion and transformations
@@ -626,6 +618,16 @@ class InitialFillStep:
         def flush_batches():
             if docs_batch:
                 collection.import_bulk(docs_batch, overwrite=False, on_duplicate="update")
+                self.total_assets_inserted += len(docs_batch)
+                self.asset_batch_counter += 1
+                if self.asset_batch_counter % 100 == 0:
+                    try:
+                        db_count = list(db.aql.execute("RETURN LENGTH(FOR a IN assets RETURN 1)"))[0]
+                        logging.info("  [progress] assets inserted so far: %d (batches=%d, db_count=%d)",
+                                     self.total_assets_inserted, self.asset_batch_counter, db_count)
+                    except Exception:
+                        logging.info("  [progress] assets inserted so far: %d (batches=%d)",
+                                     self.total_assets_inserted, self.asset_batch_counter)
                 docs_batch.clear()
             if kopp_batch:
                 kopp_collection.import_bulk(kopp_batch, overwrite=False, on_duplicate="update")
@@ -673,6 +675,12 @@ class InitialFillStep:
 
         if unknown_type_uris:
             logging.warning("Skipped %d asset(s) with unknown @type (missing in assettypes lookup).", unknown_type_uris)
+
+        try:
+            db_count = list(db.aql.execute("RETURN LENGTH(FOR a IN assets RETURN 1)"))[0]
+            logging.info("Insert complete. Total assets in DB: %d (cumulative inserted: %d)", db_count, self.total_assets_inserted)
+        except Exception:
+            logging.info("Insert complete. Total cumulative inserted: %d", self.total_assets_inserted)
 
     def _enrich_geometry(self, obj: Dict[str, Any]) -> None:
         """If a WKT geometry is present, add `wkt` and a GeoJSON `geometry` field."""
@@ -738,20 +746,22 @@ class InitialFillStep:
         """Convert bestekkoppelingen on the asset into edge documents.
 
         Important: we do not normalise here. `obj['bs']` is already recursively normalised.
+        The original order in `bs.Bestek_bestekkoppeling` is recorded in `volgnummer` (0-based).
         """
         bestek_koppelingen = obj.get("bs", {}).get("Bestek_bestekkoppeling")
         if not bestek_koppelingen:
             return
 
-        for koppeling in bestek_koppelingen:
+        for volgnummer, koppeling in enumerate(bestek_koppelingen):
             koppeling["_from"] = "assets/" + obj["_key"]
             koppeling["_to"] = "bestekken/" + koppeling["DtcBestekkoppeling_bestekId"].get(
                 "DtcIdentificator_identificator"
             )[:8]
             koppeling["_key"] = str(uuid.uuid4())
+            koppeling["volgnummer"] = volgnummer
 
             # Keep legacy behavior: store last URI segment (or None)
-            status_uri = koppeling.get("status")
+            status_uri = koppeling.get("DtcBestekkoppeling_status")
             koppeling["status"] = status_uri.split("/")[-1] if status_uri else None
 
             kopp_batch.append(koppeling)

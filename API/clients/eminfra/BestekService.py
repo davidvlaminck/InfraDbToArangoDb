@@ -1,0 +1,427 @@
+import json
+import logging
+from datetime import datetime
+
+from dateutil.relativedelta import relativedelta
+
+from API.clients.eminfra.EMInfraDomain import (
+    BestekKoppeling,
+    BestekRef,
+    PagingModeEnum,
+    SelectionDTO,
+    OperatorEnum,
+    ExpressionDTO,
+    TermDTO,
+    QueryDTO,
+    BestekKoppelingStatusEnum,
+    AssetDTO,
+)
+from API.clients.eminfra.date_helpers import validate_dates, format_datetime
+from API.clients.eminfra.query_dto_helpers import BestekkoppelingSpec
+from API.constants.http import HTTP_OK, HTTP_ACCEPTED
+
+logger = logging.getLogger(__name__)
+
+
+MSG_BESTEK_ONE_INPUT_REQUIRED = (
+    "At least one optional input parameter eDelta_dossiernummer of eDelta_besteknummer must be provided"
+)
+
+MSG_BESTEK_SINGLE = "Expected one single bestek for %s. Got %s instead."
+
+MSG_BESTEK_EXACTLY_ONE = "Exactly one of 'eDelta_besteknummer' or 'eDelta_dossiernummer' must be provided."
+
+MSG_BESTEK_EXACTLY_ONE_OLD = "Exactly one of 'eDelta_besteknummer_old' or 'eDelta_dossiernummer_old' must be provided."
+
+MSG_BESTEK_EXACTLY_ONE_NEW = "Exactly one of 'eDelta_besteknummer_new' or 'eDelta_dossiernummer_new' must be provided."
+
+
+class BestekService:
+    def __init__(self, requester):
+        self.requester = requester
+        self.BESTEKKOPPELING_UUID = "ee2e627e-bb79-47aa-956a-ea167d20acbd"
+
+    def get_bestekkoppeling_by_uuid(self, asset_uuid: str) -> list[BestekKoppeling]:
+        """
+        Ophalen van de bestekkoppelingen, gelinkt aan een asset
+
+        :param asset_uuid: Asset uuid
+        :type asset: str
+        :return: [Bestekkoppeling]
+        """
+        response = self.requester.get(
+            url=f"core/api/installaties/{asset_uuid}/kenmerken/{self.BESTEKKOPPELING_UUID}/bestekken"
+        )
+        if response.status_code != HTTP_OK:
+            logger.error(response)
+            raise ProcessLookupError(response.content.decode("utf-8"))
+
+        return [BestekKoppeling.from_dict(item) for item in response.json()["data"]]
+
+    def get_bestekkoppeling(self, asset: AssetDTO) -> list[BestekKoppeling]:
+        """
+        Ophalen van de bestekkoppelingen, gelinkt aan een asset
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :return: [Bestekkoppeling]
+        """
+        return self.get_bestekkoppeling_by_uuid(asset_uuid=asset.uuid)
+
+    def get_bestekref(
+        self, eDelta_dossiernummer: str | None = None, eDelta_besteknummer: str | None = None
+    ) -> BestekRef | None:
+        """
+        Opzoeken van een BestekRef op basis van een dossiernummer of een besteknummer.
+
+        :param eDelta_dossiernummer:
+        :type eDelta_dossiernummer: str
+        :param eDelta_besteknummer:
+        :type eDelta_besteknummer: str
+        :return: Bestekreferentie
+        :rtype: BestekRef | None
+        """
+        if eDelta_dossiernummer:
+            return self._get_bestekref_by_eDelta_dossiernummer(eDelta_dossiernummer=eDelta_dossiernummer)
+        elif eDelta_besteknummer:
+            return self._get_bestekref_by_eDelta_besteknummer(eDelta_besteknummer=eDelta_besteknummer)
+        else:
+            raise ValueError(MSG_BESTEK_ONE_INPUT_REQUIRED)
+
+    def _get_bestekref_by_eDelta_dossiernummer(self, eDelta_dossiernummer: str) -> BestekRef | None:
+        query_dto = QueryDTO(
+            size=10,
+            from_=0,
+            pagingMode=PagingModeEnum.OFFSET,
+            selection=SelectionDTO(
+                expressions=[
+                    ExpressionDTO(
+                        terms=[
+                            TermDTO(
+                                property="eDeltaDossiernummer", operator=OperatorEnum.EQ, value=eDelta_dossiernummer
+                            )
+                        ]
+                    )
+                ]
+            ),
+        )
+
+        response = self.requester.post("core/api/bestekrefs/search", data=query_dto.json())
+        if response.status_code != HTTP_OK:
+            logger.error(response)
+            raise ProcessLookupError(response.content.decode("utf-8"))
+
+        bestekrefs_list = [BestekRef.from_dict(item) for item in response.json()["data"]]
+        if len(bestekrefs_list) != 1:
+            raise ValueError(MSG_BESTEK_SINGLE % (eDelta_dossiernummer, len(bestekrefs_list)))
+        return bestekrefs_list[0]
+
+    def _get_bestekref_by_eDelta_besteknummer(self, eDelta_besteknummer: str) -> BestekRef | None:
+        query_dto = QueryDTO(
+            size=10,
+            from_=0,
+            pagingMode=PagingModeEnum.OFFSET,
+            selection=SelectionDTO(
+                expressions=[
+                    ExpressionDTO(
+                        terms=[
+                            TermDTO(property="eDeltaBesteknummer", operator=OperatorEnum.EQ, value=eDelta_besteknummer)
+                        ]
+                    )
+                ]
+            ),
+        )
+
+        response = self.requester.post("core/api/bestekrefs/search", data=query_dto.json())
+        if response.status_code != HTTP_OK:
+            logger.error(response)
+            raise ProcessLookupError(response.content.decode("utf-8"))
+
+        bestekrefs_list = [BestekRef.from_dict(item) for item in response.json()["data"]]
+        if len(bestekrefs_list) != 1:
+            raise ValueError(MSG_BESTEK_SINGLE % (eDelta_besteknummer, len(bestekrefs_list)))
+        return bestekrefs_list[0]
+
+    def change_bestekkoppelingen_by_uuid(self, asset_uuid: str, bestekkoppelingen: list[BestekKoppeling]) -> None:
+        """
+
+        :param asset_uuid: Asset uuid
+        :type asset_uuid: str
+        :param bestekkoppelingen: List of BestekKoppeling
+        :type bestekkoppelingen: list[BestekKoppeling]
+        :return: None
+        :rtype:
+        """
+        response = self.requester.put(
+            url=f"core/api/assets/{asset_uuid}/kenmerken/{self.BESTEKKOPPELING_UUID}/bestekken",
+            data=json.dumps({"data": [item.asdict() for item in bestekkoppelingen]}),
+        )
+        if response.status_code != HTTP_ACCEPTED:
+            logger.error(response)
+            raise ProcessLookupError(response.content.decode("utf-8"))
+
+    def change_bestekkoppelingen(self, asset: AssetDTO, bestekkoppelingen: list[BestekKoppeling]) -> None:
+        """
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :param bestekkoppelingen: List of BestekKoppeling
+        :type bestekkoppelingen: list[BestekKoppeling]
+        :return: None
+        :rtype:
+        """
+        return self.change_bestekkoppelingen_by_uuid(asset_uuid=asset.uuid, bestekkoppelingen=bestekkoppelingen)
+
+    def adjust_date_bestekkoppeling_by_uuid(
+        self,
+        asset_uuid: str,
+        bestek_ref_uuid: str,
+        start_datetime: datetime | None = None,
+        end_datetime: datetime | None = None,
+    ) -> dict | None:
+        """
+        Adjusts the startdate and/or the enddate of an existing bestekkoppeling.
+
+        :param asset_uuid: Asset uuid
+        :type asset_uuid: str
+        :param bestek_ref_uuid: bestekkoppeling uuid.
+        :param start_datetime: start-date of the bestekkoppeling, datetime
+        :param end_datetime: end-date of the bestekkoppeling, datetime
+        :return: response of the API call, or None when nothing is updated.
+        """
+        validate_dates(start_datetime=start_datetime, end_datetime=end_datetime)
+        bestekkoppelingen = self.get_bestekkoppeling_by_uuid(asset_uuid=asset_uuid)
+        if matching_koppeling := next(
+            (
+                k
+                for k in bestekkoppelingen
+                if (k.bestekRef.uuid if isinstance(k.bestekRef, BestekRef) else k.bestekRef.get("uuid"))
+                == bestek_ref_uuid
+            ),
+            None,
+        ):
+            if start_datetime:
+                matching_koppeling.startDatum = format_datetime(start_datetime)
+            if end_datetime:
+                matching_koppeling.eindDatum = format_datetime(end_datetime)
+            if end_datetime is None:
+                matching_koppeling.eindDatum = end_datetime
+        return self.change_bestekkoppelingen_by_uuid(asset_uuid, bestekkoppelingen)
+
+    def adjust_date_bestekkoppeling(
+        self,
+        asset: AssetDTO,
+        bestek_ref_uuid: str,
+        start_datetime: datetime | None = None,
+        end_datetime: datetime | None = None,
+    ) -> dict | None:
+        """
+        Adjusts the startdate and/or the enddate of an existing bestekkoppeling.
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :param bestek_ref_uuid: bestekkoppeling uuid.
+        :param start_datetime: start-date of the bestekkoppeling, datetime
+        :param end_datetime: end-date of the bestekkoppeling, datetime
+        :return: response of the API call, or None when nothing is updated.
+        """
+        return self.adjust_date_bestekkoppeling_by_uuid(
+            asset_uuid=asset.uuid,
+            bestek_ref_uuid=bestek_ref_uuid,
+            start_datetime=start_datetime,
+            end_datetime=end_datetime,
+        )
+
+    def end_bestekkoppeling_by_uuid(
+        self, asset_uuid: str, bestek_ref_uuid: str, end_datetime: datetime = datetime.now()
+    ) -> dict | None:
+        """
+        End a bestekkoppeling by setting an enddate. Defaults to the actual date of execution.
+
+        :param asset_uuid: Asset uuid
+        :type asset_uuid: str
+        :param bestek_ref_uuid: bestekkoppeling uuid.
+        :param end_datetime: end-date of the bestek
+        :return: response of the API call, or None when nothing is updated.
+        """
+        end_datetime_formatted = format_datetime(end_datetime)
+        bestekkoppelingen = self.get_bestekkoppeling_by_uuid(asset_uuid=asset_uuid)
+        if matching_koppeling := next(
+            (
+                k
+                for k in bestekkoppelingen
+                if (k.bestekRef.uuid if isinstance(k.bestekRef, BestekRef) else k.bestekRef.get("uuid"))
+                == bestek_ref_uuid
+            ),
+            None,
+        ):
+            matching_koppeling.eindDatum = end_datetime_formatted
+            # Missing start date of an existing bestekkoppeling gives an error when ending the bestekkoppeling.
+            # Add dummy start date 10 years back in time.
+            if not matching_koppeling.startDatum:
+                matching_koppeling.startDatum = format_datetime(end_datetime - relativedelta(years=10))
+        return self.change_bestekkoppelingen_by_uuid(asset_uuid, bestekkoppelingen)
+
+    def end_bestekkoppeling(
+        self, asset: AssetDTO, bestek_ref_uuid: str, end_datetime: datetime = datetime.now()
+    ) -> dict | None:
+        """
+        End a bestekkoppeling by setting an enddate. Defaults to the actual date of execution.
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :param bestek_ref_uuid: bestekkoppeling uuid.
+        :param end_datetime: end-date of the bestek
+        :return: response of the API call, or None when nothing is updated.
+        """
+        return self.end_bestekkoppeling_by_uuid(
+            asset_uuid=asset.uuid, bestek_ref_uuid=bestek_ref_uuid, end_datetime=end_datetime
+        )
+
+    def add_bestekkoppeling_by_uuid(self, asset_uuid: str, spec: BestekkoppelingSpec) -> dict | None:
+        """
+        Add a new bestekkoppeling. Start date default the execution date. End date default open-ended.
+        The optional parameters "eDelta_besteknummer" and "eDelta_dossiernummer" are mutually exclusive,
+         meaning that one of both optional parameters must be provided.
+
+        :param asset_uuid: Asset uuid
+        :type asset_uuid: str
+        :param spec: bestekkoppeling specification (bestek numbers/dossier, dates, categorie, insert_index)
+        :type spec: BestekkoppelingSpec
+        :return: response of the API call, or None when nothing is updated.
+        """
+        if (spec.eDelta_besteknummer is None) == (
+            spec.eDelta_dossiernummer is None
+        ):  # True if both are None or both are set
+            raise ValueError(MSG_BESTEK_EXACTLY_ONE)
+        elif spec.eDelta_besteknummer:
+            new_bestekRef = self.get_bestekref(eDelta_besteknummer=spec.eDelta_besteknummer)
+        else:
+            new_bestekRef = self.get_bestekref(eDelta_dossiernummer=spec.eDelta_dossiernummer)
+
+        # Format the start_date, or set actual date if None
+        start_datetime = format_datetime(spec.start_datetime)
+
+        # Format the end_date if present
+        if spec.end_datetime:
+            end_datetime = format_datetime(spec.end_datetime)
+        else:
+            end_datetime = None
+
+        bestekkoppelingen = self.get_bestekkoppeling_by_uuid(asset_uuid)
+
+        # Check if the new bestekkoppeling doesn't exist and append at the first index position, else do nothing
+        if new_bestekRef is None:
+            raise ValueError("new_bestekRef is required")  # noqa: TRY003
+        if not (
+            matching_koppeling := next(
+                (
+                    k
+                    for k in bestekkoppelingen
+                    if (k.bestekRef.uuid if isinstance(k.bestekRef, BestekRef) else k.bestekRef.get("uuid"))
+                    == (new_bestekRef.uuid if new_bestekRef is not None else None)
+                ),
+                None,
+            )
+        ):
+            new_bestekkoppeling = BestekKoppeling(
+                bestekRef=new_bestekRef,
+                status=BestekKoppelingStatusEnum.ACTIEF,
+                startDatum=start_datetime,
+                eindDatum=end_datetime,
+                categorie=spec.categorie,
+            )
+            # Insert the new bestekkoppeling at the first index position.
+            bestekkoppelingen.insert(spec.insert_index, new_bestekkoppeling)
+
+            return self.change_bestekkoppelingen_by_uuid(asset_uuid, bestekkoppelingen)
+
+    def add_bestekkoppeling(self, asset: AssetDTO, spec: BestekkoppelingSpec) -> dict | None:
+        """
+        Add a new bestekkoppeling. Start date default the execution date. End date default open-ended.
+        The optional parameters "eDelta_besteknummer" and "eDelta_dossiernummer" are mutually exclusive,
+         meaning that one of both optional parameters must be provided.
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :param spec: bestekkoppeling specification (bestek numbers/dossier, dates, categorie, insert_index)
+        :type spec: BestekkoppelingSpec
+        :return: response of the API call, or None when nothing is updated.
+        """
+        return self.add_bestekkoppeling_by_uuid(
+            asset_uuid=asset.uuid,
+            spec=spec,
+        )
+
+    def replace_bestekkoppeling_by_uuid(
+        self, asset_uuid: str, spec_old: BestekkoppelingSpec, spec_new: BestekkoppelingSpec
+    ) -> dict | None:
+        """
+        Replaces an existing bestekkoppeling: ends the existing bestekkoppeling and add a new one.
+
+        Call the functions end_bestekkoppeling and add_bestekkoppeling respectively
+        The optional parameters "eDelta_besteknummer[old|new]" and "eDelta_dossiernummer[old|new]" are mutually exclusive, meaning that one of both optional parameters must be provided.
+        The optional parameter start_datetime is the enddate of the existing bestek and the start date of the new bestek. Default value is the actual date.
+
+        :param asset_uuid: Asset uuid
+        :type asset_uuid: str
+        :param spec_old: bestekkoppeling specification (old bestek numbers/dossier, dates, categorie)
+        :type spec_old: BestekkoppelingSpec
+        :param spec_new: bestekkoppeling specification (new bestek numbers/dossier, dates, categorie)
+        :type spec_new: BestekkoppelingSpec
+        :return: response of the API call, or None when nothing is updated.
+        """
+        # End bestekkoppeling
+        if (spec_old.eDelta_besteknummer is None) and (
+            spec_old.eDelta_dossiernummer is None
+        ):  # True if both are None or both are set
+            raise ValueError(MSG_BESTEK_ONE_INPUT_REQUIRED)
+        elif spec_old.eDelta_besteknummer:
+            bestekref = self.get_bestekref(eDelta_besteknummer=spec_old.eDelta_besteknummer)
+        else:
+            bestekref = self.get_bestekref(eDelta_dossiernummer=spec_old.eDelta_dossiernummer)
+
+        # Determine the end_datetime for the existing bestekkoppeling. If spec_old.end_datetime is provided, use that.
+        # If not, use spec_new.start_datetime if provided. If neither is provided, default to the current datetime.
+        if spec_old.end_datetime:
+            end_datetime = spec_old.end_datetime
+        elif spec_new.start_datetime:
+            end_datetime = spec_new.start_datetime
+        else:
+            end_datetime = datetime.now()
+
+        self.end_bestekkoppeling_by_uuid(
+            asset_uuid=asset_uuid,
+            bestek_ref_uuid=bestekref.uuid if bestekref is not None else "",
+            end_datetime=end_datetime,
+        )
+
+        # Add bestekkoppeling
+        if (spec_new.eDelta_besteknummer is None) and (spec_new.eDelta_dossiernummer is None):
+            raise ValueError(MSG_BESTEK_ONE_INPUT_REQUIRED)
+        else:
+            self.add_bestekkoppeling_by_uuid(asset_uuid=asset_uuid, spec=spec_new)
+
+    def replace_bestekkoppeling(
+        self, asset: AssetDTO, spec_old: BestekkoppelingSpec, spec_new: BestekkoppelingSpec
+    ) -> dict | None:
+        """
+        Replaces an existing bestekkoppeling: ends the existing bestekkoppeling and add a new one.
+
+        Call the functions end_bestekkoppeling and add_bestekkoppeling respectively
+        The optional parameters "eDelta_besteknummer[old|new]" and "eDelta_dossiernummer[old|new]" are mutually exclusive, meaning that one of both optional parameters must be provided.
+        The optional parameter start_datetime is the enddate of the existing bestek and the start date of the new bestek. Default value is the actual date.
+
+        :param asset: Asset
+        :type asset: AssetDTO
+        :param spec_old: bestekkoppeling specification (old bestek numbers/dossier, dates, categorie)
+        :type spec_old: BestekkoppelingSpec
+        :param spec_new: bestekkoppeling specification (new bestek numbers/dossier, dates, categorie)
+        :type spec_new: BestekkoppelingSpec
+        :return: response of the API call, or None when nothing is updated.
+        """
+        return self.replace_bestekkoppeling_by_uuid(
+            asset_uuid=asset.uuid,
+            spec_old=spec_old,
+            spec_new=spec_new,
+        )

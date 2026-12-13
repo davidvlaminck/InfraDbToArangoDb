@@ -33,7 +33,12 @@ from openpyxl.styles import Font
 from pathlib import Path
 from typing import Any
 
-from API.APIEnums import AuthType, Environment
+import json
+
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
+
+from API.auth.enums import Environment
 from ArangoDBConnectionFactory import ArangoDBConnectionFactory
 
 TARGET_SHEETS = {"V&W-WL", "V&W-WA", "V&W-WO", "V&W-WW", "V&W-WVB", "Afdeling Tunnelorganisatie", "EMT_BMI", "EMT_TELE"}
@@ -132,7 +137,7 @@ def _load_settings(path: Path) -> dict[str, Any]:
 
 
 def _create_db_from_settings(settings: dict[str, Any], env: Environment) -> Any:
-    db_settings = settings["databases"][str(env.value)]
+    db_settings = settings["databases"][str(env.name).lower()]
     factory = ArangoDBConnectionFactory(
         db_name=db_settings["database"],
         username=db_settings["user"],
@@ -228,7 +233,7 @@ def build_aql() -> str:
         + "  // derive active bestek identifiers (eDeltaDossiernummer) from embedded bs.bestekkoppeling -> DOCUMENT(_to)\n"
         + "  LET actief_bestek_list = (\n"
         + "    FOR bk IN (a.bs != null ? (a.bs.Bestek_bestekkoppeling) : [])\n"
-        + "      FILTER bk.DtcBestekkoppeling_status != null && CONTAINS(bk.DtcBestekkoppeling_status, '/actief')\n"
+        + "      FILTER bk.status != null && bk.status == 'actief'\n"
         + "      LET bestekdoc = DOCUMENT(bk._to)\n"
         + "      FILTER bestekdoc != null\n"
         + "      RETURN bestekdoc.eDeltaDossiernummer\n"
@@ -342,11 +347,11 @@ def _is_not_included(record: KeuringsRecord) -> bool:
     if record.uuid in {'651ee842-7785-4a79-b4b6-b6c10c028df0','e622f112-2cc0-47eb-82a3-7d79cc941d6c'}:
         return True
     if record.toezichtgroep:
-        if record.toezichtgroep in {'ABBAMelda test', 'ANPR Extenen', 'ANPR Externen', 'De Werkvennootschap',
+        if record.toezichtgroep in {'ABBAMelda test', 'ANPR Externen', 'De Werkvennootschap',
                                     'EMT_KUNST_O', 'EMT_KUNST_W', 'EMT_WHG', 'EMT_WHM', 'EMT_WHW', 'LANTIS',
                                     'PPS_DIABOLO', 'Stad Antwerpen', 'Vlaamse Belastingdienst', 'VMM-WATER', 'W&Z'}:
             return True
-        if record.toezichtgroep == 'ANPR Externen':
+        if record.toezichtgroep == 'EMT_TELE' and not record.toezichter_agent_key:
             return True
         if record.toezichtgroep == 'UNKNOWN':
             if record.actief_bestekken and 'HVV.089' in record.actief_bestekken:
@@ -629,11 +634,6 @@ def _get_uuid_column_index(headers: list):
 
 
 def export_to_excel(records: Iterable[KeuringsRecord], out_path: Path, cutoff_date:datetime.date, validity_period: int) -> None:
-    import json
-
-    from openpyxl import Workbook
-    from openpyxl.utils import get_column_letter
-
     # records may be a large iterable; avoid forcing it into a list here.
     # However other code relied on multiple passes, so we'll consume into a list
     # only if it's not already a list/tuple. Keep existing behavior but be defensive
@@ -880,12 +880,34 @@ def export_to_excel(records: Iterable[KeuringsRecord], out_path: Path, cutoff_da
 
     wb.save(out_path)
 
+def _autofit_sheet_columns(ws: Any, *, min_width: int = 10, max_width: int = 80, padding: int = 2) -> None:
+    """Auto-adjust column widths based on cell value length."""
+
+    ws.freeze_panes = "A2"  # keep header row visible
+
+    # compute widths
+    for col_cells in ws.columns:
+        # col_cells can include merged cells etc; guard for missing column index
+        first = next(iter(col_cells), None)
+        if first is None or getattr(first, "column", None) is None:
+            continue
+
+        max_len = 0
+        for cell in col_cells:
+            v = cell.value
+            if v is None:
+                continue
+            s = str(v)
+            max_len = max(max_len, len(s))
+
+        width = min(max(min_width, max_len + padding), max_width)
+        col_letter = get_column_letter(first.column)
+        ws.column_dimensions[col_letter].width = width
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export keuringsinfo naar Excel")
     parser.add_argument("--settings", type=Path, required=True)
     parser.add_argument("--env", type=str, default="PRD", choices=[e.name for e in Environment])
-    parser.add_argument("--auth", type=str, default="JWT", choices=[a.name for a in AuthType])
     parser.add_argument(
         "--out",
         type=Path,
