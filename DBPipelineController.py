@@ -338,8 +338,31 @@ class DBPipelineController:
             }
             start_page = batch.next_page
 
+    def _write_finished_at(self, db) -> None:
+        """Record when the data sync finished in the params collection.
+
+        The RSA report service reads `params.finished_at` (a document keyed
+        `finished_at`) to populate Overzicht column C ("Data van"). Writing it
+        here — at the end of every sync cycle, right before sleep — ensures
+        reports run later the same night can surface the last sync timestamp.
+        """
+        try:
+            params_col = db.collection('params')
+            tz = ZoneInfo("Europe/Brussels")
+            now_dt = datetime.now(tz)
+            now = now_dt.isoformat()
+            params_col.insert({'_key': 'finished_at', 'value': now}, overwrite=True)
+            logging.info(f"Wrote finished_at to params collection: {now}")
+        except Exception as e:
+            logging.error(f"Failed to write finished_at to params collection: {e}")
+
     def _run_sleep(self):
         """Sleep until 03:00 the next day before next daily sync cycle."""
+        db = self.factory.create_connection()
+        try:
+            self._write_finished_at(db)
+        finally:
+            db.close()
         # Send completed update before sleeping
         enqueue_sqlite_job(
             action="update_pipeline_state",
