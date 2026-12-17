@@ -359,10 +359,7 @@ class DBPipelineController:
     def _run_sleep(self):
         """Sleep until 03:00 the next day before next daily sync cycle."""
         db = self.factory.create_connection()
-        try:
-            self._write_finished_at(db)
-        finally:
-            db.close()
+        self._write_finished_at(db)
         # Send completed update before sleeping
         enqueue_sqlite_job(
             action="update_pipeline_state",
