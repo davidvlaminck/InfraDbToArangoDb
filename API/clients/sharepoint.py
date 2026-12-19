@@ -28,6 +28,7 @@ from API.constants.http import (
     HTTP_OK,
     HTTP_CREATED,
     HTTP_NO_CONTENT,
+    HTTP_NOT_FOUND,
     HTTP_REQUEST_TIMEOUT,
     HTTP_TOO_MANY_REQUESTS,
     HTTP_SERVER_ERROR_MIN,
@@ -41,6 +42,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 MAX_SIMPLE_UPLOAD_SIZE = 250 * 1024 * 1024
 UPLOAD_SESSION_CHUNK_SIZE = 10 * 1024 * 1024
+MAX_DELETE_RETRIES = 3
 
 
 MSG_CLIENT_SECRET_REQUIRED = "client_secret is required for client credentials flow"
@@ -784,7 +786,9 @@ class SharepointClient:
 
     # ---------- Deletion ----------
 
-    def _delete_library_item_recursive(self, item_id: str, document_library_id: str | None = None, item_name: str | None = None) -> None:
+    def _delete_library_item_recursive(
+        self, item_id: str, document_library_id: str | None = None, item_name: str | None = None
+    ) -> None:
         """
         Delete an item and, if it is a folder, delete all its contents first.
 
@@ -802,7 +806,7 @@ class SharepointClient:
         def _do_delete():
             # First get the item to check if it's a folder
             resp = self._session.get(url, headers=headers)
-            if resp.status_code == 404:
+            if resp.status_code == HTTP_NOT_FOUND:
                 # Item already deleted - treat as success
                 log_name = item_name or item_id
                 logger.info("Item already deleted (404): %s", log_name)
@@ -1120,8 +1124,10 @@ class SharepointClient:
                     msg = str(exc)
                     if "423" in msg or "locked" in msg.lower() or "resourceLocked" in msg:
                         attempts += 1
-                        if attempts <= 3:
-                            logger.warning("Remote item %s locked (423); retrying in 5s (attempt %s/3)...", name, attempts)
+                        if attempts <= MAX_DELETE_RETRIES:
+                            logger.warning(
+                                "Remote item %s locked (423); retrying in 5s (attempt %s/3)...", name, attempts
+                            )
                             time.sleep(5)
                             continue
                         logger.warning("Remote item %s still locked after retries; skipping.", name)
@@ -1167,7 +1173,9 @@ class SharepointClient:
 
             if local_item.is_dir():
                 remote_folder = self._get_or_create_folder(parent_id, name, document_library_id)
-                u, up, e = self._sync_local_dir_to_library(local_item, remote_folder["id"], document_library_id, delete_remote_only)
+                u, up, e = self._sync_local_dir_to_library(
+                    local_item, remote_folder["id"], document_library_id, delete_remote_only
+                )
                 uploaded += u
                 updated += up
                 errors += e
@@ -1219,7 +1227,9 @@ class SharepointClient:
                 parent_id = "root"
 
             # Sync
-            uploaded, updated, errors = self._sync_local_dir_to_library(local_path, parent_id, document_library_id, delete_remote_only)
+            uploaded, updated, errors = self._sync_local_dir_to_library(
+                local_path, parent_id, document_library_id, delete_remote_only
+            )
         except (RequestException, OSError, RuntimeError) as exc:
             logger.error("sync_local_to_library failed: %s", exc)
             return False
@@ -1813,7 +1823,9 @@ def upload_after_run(
     set_phase("sharepoint_upload", "in_progress")
     try:
         # delete_remote_only=False: only upload/update files, don't delete remote-only items
-        success = client.sync_local_to_library(local_folder, remote_folder_path, document_library_id, delete_remote_only=False)
+        success = client.sync_local_to_library(
+            local_folder, remote_folder_path, document_library_id, delete_remote_only=False
+        )
         set_phase("sharepoint_upload", "completed" if success else "failed")
     except (RequestException, OSError, RuntimeError) as exc:
         logger.error("upload_after_run failed: %s", exc)
@@ -1851,7 +1863,12 @@ def _build_arg_parser() -> "argparse.ArgumentParser":
     sync_up_parser = subparsers.add_parser("sync-up", parents=[common], help="Mirror local folder to SharePoint folder")
     sync_up_parser.add_argument("--local-folder", required=True, help="Local folder to sync")
     sync_up_parser.add_argument("--remote-path", required=True, help="Remote folder path")
-    sync_up_parser.add_argument("--delete-remote-only", action="store_true", default=False, help="Delete remote items not present locally (default: False)")
+    sync_up_parser.add_argument(
+        "--delete-remote-only",
+        action="store_true",
+        default=False,
+        help="Delete remote items not present locally (default: False)",
+    )
 
     upload_parser = subparsers.add_parser("upload", parents=[common], help="Legacy top-level file upload")
     upload_parser.add_argument("--local-folder", required=True, help="Local folder containing files")

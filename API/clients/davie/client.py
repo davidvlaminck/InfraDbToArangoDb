@@ -3,11 +3,10 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, TypedDict
 from collections.abc import Callable
 
 from API.auth.authenticator import AWVAppAuthenticator
-from API.auth.enums import AuthType, Environment
 from API.clients.davie.davie_domain import (
     Aanlevering,
     AanleveringCreatie,
@@ -23,7 +22,15 @@ from API.clients.davie.enums import (
     AanleveringStatus,
     AanleveringSubstatus,
     ExportType,
-    LevelOfGeometry,
+)
+from API.clients.davie.exceptions import (
+    InvalidFinalizationStatusError,
+    NoResumableAanleveringError,
+    PersistenceEntryNotFoundError,
+    ProcessingFailedError,
+    TerminalAanleveringError,
+    UnexpectedFinalStateError,
+    UploadFileNotFoundError,
 )
 from API.clients.davie.persistence import (
     AanleveringEntry,
@@ -31,6 +38,9 @@ from API.clients.davie.persistence import (
     create_persistence_backend,
 )
 from API.clients.davie.rest_client import DavieRestClient
+
+
+logger = logging.getLogger(__name__)
 
 
 # Substatus sets used during polling
@@ -60,7 +70,7 @@ _TERMINAL_STATUS = {
 _DEFAULT_PRUNE_AFTER = timedelta(days=7)
 
 # Type alias for progress callback
-ProgressCallback = Callable[[AanleveringStatus, Optional[AanleveringSubstatus], int], None]
+ProgressCallback = Callable[[Optional[AanleveringStatus], Optional[AanleveringSubstatus], int], None]
 
 
 @dataclass(slots=True)
@@ -85,8 +95,9 @@ class ResumableAanlevering:
 
     def upload_file(self, file_path: Path):
         if self.is_restartable:
-            logging.info(
-                f"Uploading corrected file to failed aanlevering {self.aanlevering.nummer or self.aanlevering.id}"
+            logger.info(
+                "Uploading corrected file to failed aanlevering %s",
+                self.aanlevering.nummer or self.aanlevering.id,
             )
         self.client.upload_file(id=self.aanlevering.id, file_path=file_path)
         return self
@@ -108,6 +119,17 @@ class ResumableAanlevering:
         )
 
 
+class ResumableEntry(TypedDict):
+    id: str
+    created: datetime
+    updated: datetime
+    nummer: Optional[str]
+    status: Optional[AanleveringStatus]
+    substatus: Optional[AanleveringSubstatus]
+    as_is_aanvraag: Optional[ExportType]
+    restartable: bool
+
+
 class DavieClient:
     """Main client for DAVIE (Data Aanlevering Vlaamse Infrastructuur Elementen) API.
 
@@ -122,50 +144,35 @@ class DavieClient:
     def __init__(
         self,
         authenticator: Optional[AWVAppAuthenticator] = None,
-        auth_type: Optional[AuthType] = None,
-        env: Optional[Environment] = None,
-        settings_filename: Optional[str] = None,
-        cookie: Optional[str] = None,
         persistence_backend: Optional[PersistenceBackend] = None,
         persistence_type: str = "sqlite",
         persistence_path: Optional[Path] = None,
         prune_after_days: int = 7,
-        api_prefix: str = "",
-        **kwargs,
+        **kwargs: Any,
     ):
         """
         Initialize DavieClient.
 
         Args:
-            authenticator: AWVAppAuthenticator instance (preferred)
-            auth_type: AuthType (JWT, CERT, COOKIE) - used if no authenticator
-            env: Environment (PRD, DEV, TEI, AIM) - used if no authenticator
-            settings_filename: Settings file name (default: settings_AWV_applications.json)
-            cookie: Cookie value for COOKIE auth
-            persistence_backend: Pre-configured PersistenceBackend instance
-            persistence_type: Type of persistence backend ("sqlite", "dict", "shelve")
-            persistence_path: Path for persistence database
-            prune_after_days: Days after which to prune terminal entries
-            api_prefix: Optional API prefix (e.g., "davie-aanlevering/api/")
+            authenticator: AWVAppAuthenticator instance (preferred). Carries env,
+                auth_type, cookie and settings_filename, so those need not be
+                passed here.
+            persistence_backend: Pre-configured PersistenceBackend instance.
+            persistence_type: Type of persistence backend ("sqlite", "dict", "shelve").
+            persistence_path: Path for persistence database.
+            prune_after_days: Days after which to prune terminal entries.
+            **kwargs: Forwarded to ``RequesterFactory`` when no authenticator is given.
         """
         # Create requester
         if authenticator is not None:
             requester = authenticator.create_requester()
         else:
             from API.auth.factory import RequesterFactory
-            requester = RequesterFactory.create_requester(
-                auth_type=auth_type,
-                env=env,
-                settings_filename=settings_filename,
-                cookie=cookie,
-                **kwargs,
-            )
 
-        # Add DAVIE API path
-        requester.first_part_url += "davie-aanlevering/api/"
+            requester = RequesterFactory.create_requester(**kwargs)
 
         # Initialize REST client
-        self.rest_client = DavieRestClient(requester=requester, api_prefix=api_prefix)
+        self.rest_client = DavieRestClient(requester=requester)
 
         # Initialize persistence
         if persistence_backend is not None:
@@ -190,28 +197,9 @@ class DavieClient:
 
     def create_aanlevering_employee(
         self,
-        verificatorId: str,
-        niveau: str,
-        referentie: str,
-        besteknummer: Optional[str] = None,
-        bestekomschrijving: Optional[str] = None,
-        dienstbevelnummer: Optional[str] = None,
-        dienstbevelomschrijving: Optional[str] = None,
-        dossiernummer: Optional[str] = None,
-        nota: Optional[str] = None,
+        creatie: AanleveringCreatieMedewerker,
     ) -> Aanlevering:
-        nieuwe_aanlevering = AanleveringCreatieMedewerker(
-            verificatorId=verificatorId,
-            niveau=niveau,
-            referentie=referentie,
-            besteknummer=besteknummer,
-            bestekomschrijving=bestekomschrijving,
-            dienstbevelnummer=dienstbevelnummer,
-            dienstbevelomschrijving=dienstbevelomschrijving,
-            dossiernummer=dossiernummer,
-            nota=nota,
-        )
-        return self._create_aanlevering(nieuwe_aanlevering)
+        return self._create_aanlevering(creatie)
 
     def create_aanlevering_controlefiche(
         self,
@@ -232,22 +220,9 @@ class DavieClient:
 
     def create_aanlevering(
         self,
-        ondernemingsnummer: str,
-        besteknummer: str,
-        dossiernummer: str,
-        referentie: str,
-        dienstbevelnummer: Optional[str] = None,
-        nota: Optional[str] = None,
+        creatie: AanleveringCreatieOpdrachtnemer,
     ) -> Aanlevering:
-        nieuwe_aanlevering = AanleveringCreatieOpdrachtnemer(
-            ondernemingsnummer=ondernemingsnummer,
-            besteknummer=besteknummer,
-            dossiernummer=dossiernummer,
-            referentie=referentie,
-            dienstbevelnummer=dienstbevelnummer,
-            nota=nota,
-        )
-        return self._create_aanlevering(nieuwe_aanlevering)
+        return self._create_aanlevering(creatie)
 
     def _create_aanlevering(self, nieuwe_aanlevering: AanleveringCreatie) -> Aanlevering:
         aanlevering = self.rest_client.create_aanlevering(nieuwe_aanlevering)
@@ -257,21 +232,10 @@ class DavieClient:
     def create_aanvraag_as_is(
         self,
         aanlevering_id: str,
-        asset_types: list[str],
-        l_o_g: LevelOfGeometry = LevelOfGeometry.ALLES,
-        email: Optional[str] = None,
-        geometrie: Optional[str] = None,
-        export_type: ExportType = ExportType.JSON,
+        creatie: AsIsAanvraagCreatie,
     ) -> AsIsAanvraag:
-        as_is_aanvraag_create = AsIsAanvraagCreatie(
-            assetTypes=asset_types,
-            levelOfGeometry=l_o_g,
-            emailAdres=email,
-            geometrie=geometrie,
-            exportType=export_type,
-        )
-        as_is_aanvraag = self.rest_client.create_aanvraag_as_is(aanlevering_id, as_is_aanvraag_create)
-        self._track_as_is_aanvraag(aanlevering_id, export_type)
+        as_is_aanvraag = self.rest_client.create_aanvraag_as_is(aanlevering_id, creatie)
+        self._track_as_is_aanvraag(aanlevering_id, creatie.exportType)
         return as_is_aanvraag
 
     def track_aanlevering_by_id(self, id: str):
@@ -303,9 +267,9 @@ class DavieClient:
         if as_is_aanvraag is not None:
             entry.as_is_aanvraag = as_is_aanvraag
         self.persistence.save(entry)
-        self.persistence.prune(self.persistence.prune_after_days if hasattr(self.persistence, "prune_after_days") else 7)
+        self.persistence.prune(self.persistence.prune_after_days)
 
-    def list_resumable_aanleveringen(self) -> list[dict[str, Any]]:
+    def list_resumable_aanleveringen(self) -> list[ResumableEntry]:
         """Return resumable entries from persistence, newest first.
 
         An entry is resumable when it is in an active DAVIE status and has no terminal substatus yet.
@@ -313,23 +277,25 @@ class DavieClient:
         'restartable': the user can delete the faulty file(s) and re-upload.
         """
         entries = self.persistence.list_resumable(_RESUMABLE_STATUS)
-        resumable: list[dict[str, Any]] = []
+        resumable: list[ResumableEntry] = []
 
         for entry in entries:
             is_failed = entry.substatus in _FAILURE_SUBSTATUS
             if not is_failed and self._is_terminal_entry(entry.status, entry.substatus):
                 continue
 
-            resumable.append({
-                "id": entry.id,
-                "created": entry.created,
-                "updated": entry.updated,
-                "nummer": entry.nummer,
-                "status": entry.status,
-                "substatus": entry.substatus,
-                "as_is_aanvraag": entry.as_is_aanvraag,
-                "restartable": is_failed,
-            })
+            resumable.append(
+                {
+                    "id": entry.id,
+                    "created": entry.created,
+                    "updated": entry.updated,
+                    "nummer": entry.nummer,
+                    "status": entry.status,
+                    "substatus": entry.substatus,
+                    "as_is_aanvraag": entry.as_is_aanvraag,
+                    "restartable": is_failed,
+                }
+            )
 
         return resumable
 
@@ -351,27 +317,28 @@ class DavieClient:
 
             is_failed = aanlevering.substatus in _FAILURE_SUBSTATUS
             if self._is_terminal_entry(aanlevering.status, aanlevering.substatus) and not is_failed:
-                raise RuntimeError(
-                    f"Aanlevering {identifier} is succesvol afgerond ({aanlevering.status} / "
-                    f"{aanlevering.substatus}) en kan niet worden hervat."
-                )
+                raise TerminalAanleveringError(identifier, aanlevering.status, aanlevering.substatus)
 
             if is_failed:
                 substatus_str = aanlevering.substatus.value if aanlevering.substatus else "UNKNOWN"
-                logging.warning(
-                    f"Aanlevering {aanlevering.nummer or aanlevering.id} heeft substatus {substatus_str}. "
-                    f"Verwijder het foutieve bestand via de DAVIE-interface of via delete_file(), "
-                    f"upload daarna een gecorrigeerd bestand en roep finalize_and_wait() aan."
+                logger.warning(
+                    "Aanlevering %s heeft substatus %s. Verwijder het foutieve bestand via de "
+                    "DAVIE-interface of via delete_file(), upload daarna een gecorrigeerd bestand "
+                    "en roep finalize_and_wait() aan.",
+                    aanlevering.nummer or aanlevering.id,
+                    substatus_str,
                 )
 
             return ResumableAanlevering(client=self, aanlevering=aanlevering)
 
-        available = ", ".join(
-            f"{item.get('nummer') or item['id']} ({item['id']})"
-            + (" [gefaald]" if item.get("restartable") else "")
-            for item in self.list_resumable_aanleveringen()
-        ) or "geen"
-        raise ValueError(f"Geen resumable aanlevering gevonden voor {identifier!r}. Beschikbaar: {available}.")
+        available = (
+            ", ".join(
+                f"{item.get('nummer') or item['id']} ({item['id']})" + (" [gefaald]" if item.get("restartable") else "")
+                for item in self.list_resumable_aanleveringen()
+            )
+            or "geen"
+        )
+        raise NoResumableAanleveringError(identifier, available)
 
     def resume_latest_aanlevering(
         self,
@@ -386,7 +353,7 @@ class DavieClient:
         """
         resumable = self.list_resumable_aanleveringen()
         if len(resumable) == 0:
-            raise RuntimeError("Geen resumable aanlevering gevonden in persistence.")
+            raise NoResumableAanleveringError()
 
         entry = resumable[0]
         aanlevering_id = entry["id"]
@@ -394,31 +361,30 @@ class DavieClient:
         self.track_aanlevering_by_id(id=aanlevering_id)
         refreshed_entry = self.persistence.get(aanlevering_id)
         if refreshed_entry:
-            entry = {
-                "id": refreshed_entry.id,
-                "created": refreshed_entry.created,
-                "updated": refreshed_entry.updated,
-                "nummer": refreshed_entry.nummer,
-                "status": refreshed_entry.status,
-                "substatus": refreshed_entry.substatus,
-                "as_is_aanvraag": refreshed_entry.as_is_aanvraag,
-            }
-        status = entry.get("status")
-        substatus = entry.get("substatus")
+            entry = ResumableEntry(
+                id=refreshed_entry.id,
+                created=refreshed_entry.created,
+                updated=refreshed_entry.updated,
+                nummer=refreshed_entry.nummer,
+                status=refreshed_entry.status,
+                substatus=refreshed_entry.substatus,
+                as_is_aanvraag=refreshed_entry.as_is_aanvraag,
+                restartable=False,
+            )
+        status = entry["status"]
+        substatus = entry["substatus"]
 
         if self._is_terminal_entry(status=status, substatus=substatus):
-            raise RuntimeError(
-                f"Aanlevering {aanlevering_id} is al klaar met status {status} / {substatus}. "
-                "Niets te hervatten."
-            )
+            raise TerminalAanleveringError(aanlevering_id, status, substatus, successful=False)
 
         if status == AanleveringStatus.DATA_AANGEVRAAGD:
-            return self.wait_and_download_as_is_result(
+            result = self.wait_and_download_as_is_result(
                 aanlevering_id=aanlevering_id,
                 interval=interval,
                 dir_path=dir_path,
                 on_progress=on_progress,
             )
+            return result is not None
 
         return self.finalize_and_wait(id=aanlevering_id, interval=interval, on_progress=on_progress)
 
@@ -438,7 +404,7 @@ class DavieClient:
         aanlevering_id: str,
         interval: int = 10,
         on_progress: Optional[ProgressCallback] = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Poll the API every `interval` seconds until a non-pending substatus is reached.
 
         Returns the final persistence entry.
@@ -446,19 +412,30 @@ class DavieClient:
         start = time.monotonic()
         last_poll = start - interval  # trigger immediate first poll
 
-        entry = self.persistence.get(aanlevering_id) or {}
-        entry_dict = {
-            "id": aanlevering_id,
-            "created": entry.created if entry else datetime.now(),
-            "updated": entry.updated if entry else datetime.now(),
-            "nummer": entry.nummer if entry else aanlevering_id,
-            "status": entry.status if entry else None,
-            "substatus": entry.substatus if entry else None,
-            "as_is_aanvraag": entry.as_is_aanvraag if entry else None,
-        }
+        entry = self.persistence.get(aanlevering_id)
+        if entry is None:
+            entry_dict: dict[str, Any] = {
+                "id": aanlevering_id,
+                "created": datetime.now(),
+                "updated": datetime.now(),
+                "nummer": aanlevering_id,
+                "status": None,
+                "substatus": None,
+                "as_is_aanvraag": None,
+            }
+        else:
+            entry_dict = {
+                "id": aanlevering_id,
+                "created": entry.created,
+                "updated": entry.updated,
+                "nummer": entry.nummer or aanlevering_id,
+                "status": entry.status,
+                "substatus": entry.substatus,
+                "as_is_aanvraag": entry.as_is_aanvraag,
+            }
         nummer = entry_dict.get("nummer", aanlevering_id)
 
-        logging.info(f"Polling aanlevering {nummer} ({aanlevering_id})")
+        logger.info("Polling aanlevering %s (%s)", nummer, aanlevering_id)
 
         while True:
             now = time.monotonic()
@@ -478,18 +455,22 @@ class DavieClient:
             substatus = entry_dict.get("substatus")
 
             if on_progress:
-                on_progress(status, substatus, elapsed)
+                on_progress(
+                    status if isinstance(status, AanleveringStatus) else None,
+                    substatus if isinstance(substatus, AanleveringSubstatus) else None,
+                    elapsed,
+                )
 
             if substatus not in _PENDING_SUBSTATUS:
                 break
 
-            time.sleep(min(0.5, interval / 10))
+            time.sleep(interval)
 
         return entry_dict
 
     def upload_file(self, id: str, file_path: Path):
         if not file_path.is_file():
-            raise FileNotFoundError(f"File does not exist: {file_path}")
+            raise UploadFileNotFoundError(file_path)
         self.rest_client.upload_file(id=id, file_path=file_path)
 
     def wait_and_download_as_is_result(
@@ -515,9 +496,10 @@ class DavieClient:
             if substatus != AanleveringSubstatus.BESCHIKBAAR:
                 status_str = status.value if status else "UNKNOWN"
                 substatus_str = substatus.value if substatus else "UNKNOWN"
-                logging.error(
-                    f"As-is download niet mogelijk: eindigde met status {status_str} / {substatus_str}. "
-                    f"Verwacht: BESCHIKBAAR"
+                logger.error(
+                    "As-is download niet mogelijk: eindigde met status %s / %s. Verwacht: BESCHIKBAAR",
+                    status_str,
+                    substatus_str,
                 )
                 return None
 
@@ -528,11 +510,11 @@ class DavieClient:
                 dir_path=dir_path,
                 file_name=file_name,
             )
-            logging.info(f"As-is resultaat opgeslagen als {file_name}")
+            logger.info("As-is resultaat opgeslagen als %s", file_name)
             return dir_path / file_name
 
         except Exception:
-            logging.exception("Unexpected error while waiting for/downloading as-is result")
+            logger.exception("Unexpected error while waiting for/downloading as-is result")
             return None
 
     def finalize_and_wait(
@@ -545,28 +527,35 @@ class DavieClient:
         self.track_aanlevering_by_id(id)
         entry = self.persistence.get(id)
         if not entry:
-            raise ValueError(f"No persistence entry for aanlevering {id}")
+            raise PersistenceEntryNotFoundError(id)
         status = entry.status
         substatus = entry.substatus
 
         # Already past finalization – nothing left to do.
         if status == AanleveringStatus.DATA_AANGELEVERD and substatus == AanleveringSubstatus.AANGEBODEN:
-            logging.info(f"Aanlevering {id} is reeds aangeboden.")
+            logger.info("Aanlevering %s is reeds aangeboden.", id)
             return True
 
-        if status not in {AanleveringStatus.DATA_AANGELEVERD, AanleveringStatus.IN_OPMAAK, AanleveringStatus.DATA_AANGEVRAAGD}:
+        if status not in {
+            AanleveringStatus.DATA_AANGELEVERD,
+            AanleveringStatus.IN_OPMAAK,
+            AanleveringStatus.DATA_AANGEVRAAGD,
+        }:
             status_str = status.value if status else "UNKNOWN"
-            logging.error(
-                f"Finaliseren niet mogelijk: aanlevering {id} heeft status {status_str} "
-                f"in plaats van IN_OPMAAK / DATA_AANGELEVERD / DATA_AANGEVRAAGD."
+            logger.error(
+                "Finaliseren niet mogelijk: aanlevering %s heeft status %s in plaats van "
+                "IN_OPMAAK / DATA_AANGELEVERD / DATA_AANGEVRAAGD.",
+                id,
+                status_str,
             )
-            raise RuntimeError(f"Invalid status for finalization: {status_str}")
+            raise InvalidFinalizationStatusError(status_str)
 
         # Explicitly trigger (re)finalization for resumable jobs.
-        should_call_finalize = (
-            status in {AanleveringStatus.IN_OPMAAK, AanleveringStatus.DATA_AANGELEVERD, AanleveringStatus.DATA_AANGEVRAAGD}
-            and substatus in (_PENDING_SUBSTATUS | _FAILURE_SUBSTATUS | _RECOVERABLE_SUCCESS_SUBSTATUS)
-        )
+        should_call_finalize = status in {
+            AanleveringStatus.IN_OPMAAK,
+            AanleveringStatus.DATA_AANGELEVERD,
+            AanleveringStatus.DATA_AANGEVRAAGD,
+        } and substatus in (_PENDING_SUBSTATUS | _FAILURE_SUBSTATUS | _RECOVERABLE_SUCCESS_SUBSTATUS)
 
         if should_call_finalize:
             try:
@@ -585,41 +574,52 @@ class DavieClient:
                         and refreshed_substatus in _PENDING_SUBSTATUS
                     )
                     if can_continue_polling:
-                        logging.info(
-                            f"Finalize for {id} returned non-fatal error ({ex}); continuing with polling."
+                        logger.info(
+                            "Finalize for %s returned non-fatal error (%s); continuing with polling.",
+                            id,
+                            ex,
                         )
                     else:
                         raise
 
-        entry = self._poll_until_done(
+        entry_poll: dict[str, Any] = self._poll_until_done(
             aanlevering_id=id,
             interval=interval,
             on_progress=on_progress,
         )
 
-        substatus = entry.get("substatus")
-        status = entry.get("status")
-        nummer = entry.get("nummer", id)
+        substatus = entry_poll.get("substatus")
+        status = entry_poll.get("status")
+        nummer = entry_poll.get("nummer", id)
 
         if substatus in _FAILURE_SUBSTATUS:
             substatus_str = substatus.value if substatus else "UNKNOWN"
-            logging.error(
-                f"Verwerking mislukt: aanlevering {nummer} ({id}) is geëindigd met substatus {substatus_str}. "
-                f"Controleer de validatiefouten of doorstromingfouten via de API."
+            logger.error(
+                "Verwerking mislukt: aanlevering %s (%s) is geëindigd met substatus %s. "
+                "Controleer de validatiefouten of doorstromingfouten via de API.",
+                nummer,
+                id,
+                substatus_str,
             )
-            raise RuntimeError(f"Processing failed with substatus: {substatus_str}")
+            raise ProcessingFailedError(substatus_str)
 
         if substatus not in _SUCCESS_SUBSTATUS:
             status_str = status.value if status else "UNKNOWN"
             substatus_str = substatus.value if substatus else "UNKNOWN"
-            logging.error(
-                f"Onverwachte toestand: aanlevering {nummer} ({id}) bereikte toestand: "
-                f"{status_str} / {substatus_str}"
+            logger.error(
+                "Onverwachte toestand: aanlevering %s (%s) bereikte toestand: %s / %s",
+                nummer,
+                id,
+                status_str,
+                substatus_str,
             )
-            raise RuntimeError(f"Unexpected final state: {status_str} / {substatus_str}")
+            raise UnexpectedFinalStateError(status_str, substatus_str)
 
-        logging.info(
-            f"Aanlevering {nummer} afgerond – status: {status}  substatus: {substatus}"
+        logger.info(
+            "Aanlevering %s afgerond – status: %s  substatus: %s",
+            nummer,
+            status,
+            substatus,
         )
         return True
 
@@ -630,7 +630,9 @@ class DavieClient:
         self.rest_client.download_as_is_errors(aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path)
 
     def download_doorstromingfouten(self, aanlevering_id: str, file_name: str, dir_path: Path) -> None:
-        self.rest_client.download_doorstromingfouten(aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path)
+        self.rest_client.download_doorstromingfouten(
+            aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path
+        )
 
     def download_doorstroming_id_mapping(self, aanlevering_id: str, file_name: str, dir_path: Path) -> None:
         self.rest_client.download_doorstroming_id_mapping(
@@ -653,12 +655,16 @@ class DavieClient:
         self.rest_client.download_validatiefouten(aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path)
 
     def download_verificatierapport(self, aanlevering_id: str, file_name: str, dir_path: Path) -> None:
-        self.rest_client.download_verificatierapport(aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path)
+        self.rest_client.download_verificatierapport(
+            aanlevering_id=aanlevering_id, file_name=file_name, dir_path=dir_path
+        )
 
     def get_losse_validatie(self, id: str) -> LosseValidatie:
         return self.rest_client.get_losse_validatie(id=id)
 
-    def list_losse_validatie_bestanden(self, id: str, from_: int = 0, size: int = 100) -> list[LosseValidatieBestandResultaat]:
+    def list_losse_validatie_bestanden(
+        self, id: str, from_: int = 0, size: int = 100
+    ) -> list[LosseValidatieBestandResultaat]:
         return self.rest_client.list_losse_validatie_bestanden(id=id, from_=from_, size=size)
 
     def close(self) -> None:
